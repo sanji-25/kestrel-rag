@@ -196,7 +196,11 @@
   font-size: 0.82rem;
   font-weight: 560;
   white-space: nowrap;
-  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 120ms var(--ease-out);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .btn-primary {
@@ -1036,6 +1040,16 @@ input[type="range"] {
   border-radius: var(--radius-lg);
   padding: 14px;
   box-shadow: var(--shadow-popover);
+  opacity: 1;
+  transform: scale(1);
+  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+}
+
+@starting-style {
+  .lightbox-inner {
+    opacity: 0;
+    transform: scale(0.96);
+  }
 }
 
 .lightbox-inner img {

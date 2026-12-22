@@ -17,13 +17,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
-use tower_http::cors::CorsLayer;
 
 use crate::embedder::Embedder;
 use crate::ingest::{ingest_directory, WatchManager};
 use crate::rag::{stream_rag_response, LlmConfig};
 use crate::search::{execute_search, validate_path_in_roots, SearchRequest};
 use crate::store::Store;
+
+const MAX_SERVED_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const CONSOLE_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'";
 
 pub struct AppState {
     pub store: Arc<Store>,
@@ -53,6 +55,15 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorResponse { error: msg.into() })).into_response()
 }
 
+fn search_error_response(err: anyhow::Error) -> Response {
+    let msg = err.to_string();
+    if msg.contains("forbidden") || msg.contains("outside authorized") {
+        json_error(StatusCode::FORBIDDEN, msg)
+    } else {
+        json_error(StatusCode::BAD_REQUEST, msg)
+    }
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health_handler))
@@ -64,7 +75,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/file", get(file_handler))
         .route("/api/index", delete(clear_index_handler))
         .fallback(static_handler)
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
@@ -185,14 +195,7 @@ async fn search_handler(
 
     match result {
         Ok(Ok(resp)) => Json(resp).into_response(),
-        Ok(Err(err)) => {
-            let msg = err.to_string();
-            if msg.contains("forbidden") || msg.contains("outside authorized") {
-                json_error(StatusCode::FORBIDDEN, msg)
-            } else {
-                json_error(StatusCode::BAD_REQUEST, msg)
-            }
-        }
+        Ok(Err(err)) => search_error_response(err),
         Err(err) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("search task panicked: {err}"),
@@ -216,7 +219,7 @@ async fn ask_handler(
 
     let search_resp = match search_res {
         Ok(Ok(resp)) => resp,
-        Ok(Err(err)) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Ok(Err(err)) => return search_error_response(err),
         Err(err) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -285,6 +288,22 @@ async fn file_handler(
         return json_error(StatusCode::NOT_FOUND, "target is not a file");
     }
 
+    match tokio::fs::metadata(&canonical).await {
+        Ok(meta) if meta.len() > MAX_SERVED_FILE_BYTES => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("file exceeds {MAX_SERVED_FILE_BYTES}-byte preview limit"),
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed inspecting file: {err}"),
+            );
+        }
+    }
+
     match tokio::fs::read(&canonical).await {
         Ok(bytes) => {
             let mime = mime_guess::from_path(&canonical).first_or_octet_stream();
@@ -292,6 +311,7 @@ async fn file_handler(
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                    (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
                     (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
                     (header::CACHE_CONTROL, "private, max-age=300".to_string()),
                 ],
@@ -372,6 +392,8 @@ async fn static_handler(State(state): State<Arc<AppState>>, uri: Uri) -> Respons
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                    (header::CONTENT_SECURITY_POLICY, CONSOLE_CSP.to_string()),
+                    (header::X_FRAME_OPTIONS, "DENY".to_string()),
                     (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
                 ],
                 bytes,
@@ -587,7 +609,17 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         }
 
-        // 9. Missing static assets return true HTTP 404.
+        // 9. Missing static assets return true HTTP 404; root sets CSP + X-Frame-Options.
+        let root_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        assert!(root_resp.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        assert_eq!(root_resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert!(root_resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
         for missing in ["/styles/missing.css", "/missing.js", "/fonts/inter.woff2"] {
             let resp = app
                 .clone()
@@ -596,6 +628,41 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "expected 404 for {missing}");
         }
+
+        // 9b. /api/file sets sandbox CSP and nosniff; /api/ask returns 403 on image_path traversal.
+        let safe_file_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/file?path={}", img_path.to_string_lossy().replace('/', "%2F")))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(safe_file_resp.status(), StatusCode::OK);
+        assert_eq!(safe_file_resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(), "sandbox");
+        assert_eq!(safe_file_resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+
+        let ask_trav = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ask")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "query": "describe image",
+                            "image_path": format!("{}/../secret.txt", corpus_dir.path().display())
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_trav.status(), StatusCode::FORBIDDEN);
 
         // 10. Clear index resets counts to 0.
         let resp = app
