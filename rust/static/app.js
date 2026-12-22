@@ -1,18 +1,23 @@
 const state = {
+  activeTab: "search",
   modality: "all",
   rerank: true,
   weights: { bm25: 1.0, dense: 1.0, clip: 0.6 },
   topK: 8,
+  mmrLambda: 1.0, // 1.0 means disabled
+  maxPerFile: null,
   watching: false,
   watchedDir: null,
   clearArmed: false,
   clearTimer: null,
   lastHits: [],
   citationToChunkId: new Map(),
+  activeSessionId: null,
   ragAbort: null,
 };
 
 const el = (id) => document.getElementById(id);
+let lastFocusedBeforeModal = null;
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
@@ -57,6 +62,26 @@ function formatScore(val, digits = 3) {
   return Number(val).toFixed(digits);
 }
 
+/* ── Tabs ──────────────────────────────────────────────────────────────── */
+function switchTab(tab) {
+  state.activeTab = tab;
+  const mapping = {
+    search: ["tab-search", "workspace"],
+    explorer: ["tab-explorer", "explorer-view"],
+    analytics: ["tab-analytics", "analytics-view"],
+  };
+  Object.entries(mapping).forEach(([key, [btnId, viewId]]) => {
+    const active = key === tab;
+    el(btnId).classList.toggle("is-active", active);
+    el(btnId).setAttribute("aria-selected", String(active));
+    el(viewId).hidden = !active;
+  });
+
+  if (tab === "explorer") fetchExplorer();
+  if (tab === "analytics") fetchAnalytics();
+}
+
+/* ── Health & Ingestion ────────────────────────────────────────────────── */
 async function fetchHealth() {
   const pill = el("health-pill");
   const label = el("health-label");
@@ -153,6 +178,8 @@ async function handleIngest(event) {
         `<span>${data.chunks_created} chunks · ${data.images_indexed} images · ${Number(data.elapsed_ms).toFixed(1)} ms${errSuffix}</span>`
     );
     await fetchHealth();
+    if (state.activeTab === "explorer") fetchExplorer();
+    if (state.activeTab === "analytics") fetchAnalytics();
   } catch (err) {
     showIngestFeedback(`Ingest failed: ${escapeHtml(err.message)}`, true);
   } finally {
@@ -222,12 +249,14 @@ async function handleClearIndex() {
     const res = await fetch("/api/index", { method: "DELETE" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    showIngestFeedback("SQLite index cleared and watcher stopped.");
+    showIngestFeedback("SQLite file index cleared and watcher stopped (saved threads preserved).");
     el("waterfall-card").hidden = true;
     el("results-meta").hidden = true;
     state.lastHits = [];
     renderEmpty("Index cleared", "Index a directory above to rebuild chunks, FTS5 tokens, and vector embeddings.");
     await fetchHealth();
+    if (state.activeTab === "explorer") fetchExplorer();
+    if (state.activeTab === "analytics") fetchAnalytics();
   } catch (err) {
     showIngestFeedback(`Clear failed: ${escapeHtml(err.message)}`, true);
   } finally {
@@ -236,8 +265,13 @@ async function handleClearIndex() {
   }
 }
 
+/* ── Search ────────────────────────────────────────────────────────────── */
 function currentSearchPayload() {
   const imagePath = el("image-query-input").value.trim();
+  const extRaw = el("filter-extensions").value.trim();
+  const prefixRaw = el("filter-prefix").value.trim();
+  const maxPerFileRaw = el("filter-max-per-file").value;
+
   const payload = {
     query: el("search-input").value.trim(),
     modality: state.modality,
@@ -246,6 +280,15 @@ function currentSearchPayload() {
     weights: { ...state.weights },
   };
   if (imagePath) payload.image_path = imagePath;
+  if (prefixRaw) payload.path_prefix = prefixRaw;
+  if (extRaw) {
+    payload.extensions = extRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (maxPerFileRaw) payload.max_per_file = Number(maxPerFileRaw);
+  if (state.mmrLambda < 1.0) payload.mmr_lambda = state.mmrLambda;
   return payload;
 }
 
@@ -294,9 +337,7 @@ function renderEmpty(title, message, showReset = false) {
         b.classList.toggle("is-active", b.dataset.modality === "all");
       });
       el("weights-reset-btn").click();
-      if (el("search-input").value.trim()) {
-        handleSearch();
-      }
+      if (el("search-input").value.trim()) handleSearch();
     });
   }
 }
@@ -313,10 +354,14 @@ function renderHits(hits, query, meta = null) {
       state.weights.bm25 !== 1.0 ||
       state.weights.dense !== 1.0 ||
       state.weights.clip !== 0.6 ||
+      state.mmrLambda < 1.0 ||
+      Boolean(el("filter-extensions").value.trim()) ||
+      Boolean(el("filter-prefix").value.trim()) ||
+      Boolean(el("filter-max-per-file").value) ||
       Boolean(el("image-query-input").value.trim());
     renderEmpty(
       "No matching passages",
-      "Try broader keywords, switch modality to All, or index additional directories.",
+      "Try broader keywords, clear scoped filters, or index additional directories.",
       hasFilter
     );
     return;
@@ -325,9 +370,13 @@ function renderHits(hits, query, meta = null) {
   if (meta) {
     metaBar.hidden = false;
     el("results-count-label").textContent = `${hits.length} result(s) from ${meta.total_candidates} candidate(s)`;
+    const flags = [];
+    if (meta.reranked) flags.push("reranked");
+    if (meta.diversity_applied) flags.push("MMR");
+    if (meta.max_per_file) flags.push(`max/file=${meta.max_per_file}`);
     el("results-config-label").textContent =
       `k=${meta.rrf_k} · bm25=${meta.weights.bm25} dense=${meta.weights.dense} clip=${meta.weights.clip}` +
-      (meta.reranked ? " · reranked" : "");
+      (flags.length ? ` · ${flags.join(" · ")}` : "");
   }
 
   list.innerHTML = "";
@@ -378,11 +427,14 @@ function renderHits(hits, query, meta = null) {
       </div>
       <div class="score-row">
         <div class="score-pills">${pills.join("")}</div>
-        ${canExpand ? `<button class="expand-btn" type="button" data-expanded="false">Show full chunk</button>` : ""}
+        <div class="card-actions">
+          <button class="expand-btn context-btn" type="button" data-chunk-id="${hit.chunk_id}">Context</button>
+          ${canExpand ? `<button class="expand-btn toggle-chunk-btn" type="button" data-expanded="false">Show full chunk</button>` : ""}
+        </div>
       </div>
     `;
 
-    const expandBtn = card.querySelector(".expand-btn");
+    const expandBtn = card.querySelector(".toggle-chunk-btn");
     if (expandBtn) {
       const pre = card.querySelector(".snippet-block");
       expandBtn.addEventListener("click", () => {
@@ -391,6 +443,11 @@ function renderHits(hits, query, meta = null) {
         expandBtn.dataset.expanded = expanded ? "false" : "true";
         expandBtn.textContent = expanded ? "Show full chunk" : "Collapse chunk";
       });
+    }
+
+    const ctxBtn = card.querySelector(".context-btn");
+    if (ctxBtn) {
+      ctxBtn.addEventListener("click", () => openChunkContext(hit.chunk_id));
     }
 
     const previewBtn = card.querySelector(".thumb-btn");
@@ -406,6 +463,7 @@ function renderHits(hits, query, meta = null) {
 
 async function handleSearch(event) {
   if (event) event.preventDefault();
+  switchTab("search");
   const payload = currentSearchPayload();
   const errBox = el("search-error");
   const list = el("results-list");
@@ -442,6 +500,62 @@ async function handleSearch(event) {
   }
 }
 
+/* ── Chunk Context Modal ───────────────────────────────────────────────── */
+function chunkRangeLabel(c) {
+  if (c.page_number) return `p.${c.page_number}`;
+  if (c.start_line && c.end_line) return `L${c.start_line}-L${c.end_line}`;
+  return c.modality;
+}
+
+async function openChunkContext(chunkId) {
+  lastFocusedBeforeModal = document.activeElement;
+  const modal = el("context-modal");
+  const body = el("context-modal-body");
+  const title = el("context-modal-title");
+  title.textContent = "Loading context…";
+  body.innerHTML = "";
+  modal.hidden = false;
+  el("context-close-btn").focus();
+
+  try {
+    const res = await fetch(`/api/chunk/${encodeURIComponent(chunkId)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+    title.textContent = `${data.chunk.file_path} (${data.sibling_count} chunk(s))`;
+    const sections = [
+      ["Previous chunk", data.prev, false],
+      ["Matched chunk", data.chunk, true],
+      ["Next chunk", data.next, false],
+    ].filter(([, c]) => Boolean(c));
+
+    body.innerHTML = sections
+      .map(
+        ([label, c, isTarget]) => `
+        <div class="context-chunk ${isTarget ? "is-target" : ""}">
+          <div class="context-chunk-head">
+            <span>${escapeHtml(label)}${c.heading_or_symbol ? ` · ${escapeHtml(c.heading_or_symbol)}` : ""}</span>
+            <span>${escapeHtml(chunkRangeLabel(c))}</span>
+          </div>
+          <pre>${escapeHtml(c.content)}</pre>
+        </div>`
+      )
+      .join("");
+  } catch (err) {
+    title.textContent = "Context unavailable";
+    body.innerHTML = `<div class="error-banner">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function closeContextModal() {
+  el("context-modal").hidden = true;
+  if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
+    lastFocusedBeforeModal.focus();
+  }
+  lastFocusedBeforeModal = null;
+}
+
+/* ── RAG Sessions & Streaming ──────────────────────────────────────────── */
 function focusCitation(citeIndex) {
   const chunkId = state.citationToChunkId.get(Number(citeIndex));
   if (!chunkId) return;
@@ -466,9 +580,86 @@ function renderAnswerWithCitations(rawText) {
     });
 }
 
+function updateSessionButtons() {
+  const hasSession = Boolean(state.activeSessionId);
+  el("export-session-btn").disabled = !hasSession;
+  el("delete-session-btn").disabled = !hasSession;
+}
+
+async function fetchSessions() {
+  try {
+    const res = await fetch("/api/sessions");
+    if (!res.ok) return;
+    const data = await res.json();
+    const sel = el("session-select");
+    const current = state.activeSessionId ? String(state.activeSessionId) : "";
+    sel.innerHTML = `<option value="">New thread</option>`;
+    (data.sessions || []).forEach((s) => {
+      const opt = document.createElement("option");
+      opt.value = String(s.id);
+      opt.textContent = `${s.title} (${s.message_count})`;
+      sel.appendChild(opt);
+    });
+    sel.value = current;
+    updateSessionButtons();
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function loadSession(sessionId) {
+  const historyBox = el("rag-history");
+  if (!sessionId) {
+    state.activeSessionId = null;
+    historyBox.hidden = true;
+    historyBox.innerHTML = "";
+    el("rag-answer").textContent = "";
+    el("rag-query-display").textContent = "";
+    el("rag-citations-section").hidden = true;
+    el("rag-prompt-details").hidden = true;
+    updateSessionButtons();
+    return;
+  }
+
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    state.activeSessionId = data.session.id;
+    updateSessionButtons();
+    openRagDrawer();
+
+    const msgs = data.messages || [];
+    if (msgs.length === 0) {
+      historyBox.hidden = true;
+      historyBox.innerHTML = "";
+    } else {
+      historyBox.hidden = false;
+      historyBox.innerHTML = msgs
+        .map((m) => {
+          const isUser = m.role === "user";
+          const roleLabel = isUser ? "You" : `Kestrel${m.mode ? ` · ${m.mode}` : ""}`;
+          return `<div class="history-turn ${isUser ? "is-user" : "is-assistant"}">
+            <span class="history-role">${escapeHtml(roleLabel)}</span>
+            ${escapeHtml(m.content)}
+          </div>`;
+        })
+        .join("");
+    }
+    el("rag-query-display").textContent = `Continuing thread: ${data.session.title}`;
+    el("rag-answer").textContent = "";
+    el("rag-citations-section").hidden = true;
+    el("rag-prompt-details").hidden = true;
+  } catch (err) {
+    el("rag-error").hidden = false;
+    el("rag-error").textContent = `Failed loading thread: ${err.message}`;
+  }
+}
+
 function openRagDrawer() {
   el("rag-drawer").hidden = false;
   el("workspace").classList.add("has-rag-open");
+  fetchSessions();
 }
 
 function closeRagDrawer() {
@@ -481,12 +672,17 @@ function closeRagDrawer() {
 }
 
 async function handleAsk() {
+  switchTab("search");
   const payload = currentSearchPayload();
   if (!payload.query) {
     const errBox = el("search-error");
     errBox.hidden = false;
     errBox.textContent = "Enter a question to run grounded RAG synthesis.";
+    el("search-input").focus();
     return;
+  }
+  if (state.activeSessionId) {
+    payload.session_id = state.activeSessionId;
   }
 
   el("search-error").hidden = true;
@@ -546,6 +742,10 @@ async function handleAsk() {
       }
 
       if (eventName === "retrieval") {
+        if (parsed.session_id) {
+          state.activeSessionId = parsed.session_id;
+          updateSessionButtons();
+        }
         const isLlm = parsed.mode === "llm";
         modeBadge.textContent = isLlm ? `LLM · ${parsed.model}` : "Extractive · Offline";
         modeBadge.classList.toggle("is-llm", isLlm);
@@ -555,6 +755,8 @@ async function handleAsk() {
             rrf_k: 60,
             weights: payload.weights,
             reranked: parsed.reranked,
+            diversity_applied: parsed.diversity_applied,
+            max_per_file: payload.max_per_file || null,
             total_candidates: parsed.total_candidates,
           });
         }
@@ -582,6 +784,7 @@ async function handleAsk() {
         errorEl.textContent = parsed.message || "Streaming error occurred.";
       } else if (eventName === "done") {
         answerEl.classList.remove("is-streaming");
+        fetchSessions();
       }
     };
 
@@ -596,11 +799,8 @@ async function handleAsk() {
         let eventName = "message";
         const dataLines = [];
         for (const line of block.split("\n")) {
-          if (line.startsWith("event:")) {
-            eventName = line.slice(6).trim();
-          } else if (line.startsWith("data:")) {
-            dataLines.push(line.slice(5).trim());
-          }
+          if (line.startsWith("event:")) eventName = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
         }
         handleEvent(eventName, dataLines.join("\n"));
       }
@@ -617,10 +817,123 @@ async function handleAsk() {
   }
 }
 
-let lastFocusedBeforeLightbox = null;
+/* ── Corpus Explorer ───────────────────────────────────────────────────── */
+async function fetchExplorer() {
+  const params = new URLSearchParams();
+  const mod = el("exp-modality").value;
+  const ext = el("exp-ext").value.trim();
+  const prefix = el("exp-prefix").value.trim();
+  if (mod && mod !== "all") params.set("modality", mod);
+  if (ext) params.set("ext", ext);
+  if (prefix) params.set("prefix", prefix);
+  params.set("limit", "200");
 
+  const tbody = el("explorer-tbody");
+  const meta = el("explorer-meta");
+  try {
+    const res = await fetch(`/api/files?${params.toString()}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    meta.textContent = `Showing ${(data.files || []).length} of ${data.total} indexed file(s)`;
+
+    if (!data.files || data.files.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:24px;">No indexed files match these filters.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = "";
+    data.files.forEach((f) => {
+      const tr = document.createElement("tr");
+      const extLabel = f.extension ? `.${f.extension}` : "—";
+      tr.innerHTML = `
+        <td class="cell-path">${escapeHtml(f.path)}</td>
+        <td><span class="modality-tag">${escapeHtml(f.modality)}</span></td>
+        <td class="mono">${escapeHtml(extLabel)}</td>
+        <td class="num">${f.chunk_count}</td>
+        <td class="num">${formatBytes(f.size_bytes)}</td>
+        <td class="mono" style="color:var(--text-muted)">${escapeHtml(f.sha256_short)}</td>
+        <td><button class="expand-btn" type="button">Scope search</button></td>
+      `;
+      tr.querySelector("button").addEventListener("click", () => {
+        el("filter-prefix").value = f.path;
+        el("weights-drawer").hidden = false;
+        el("weights-toggle-btn").setAttribute("aria-expanded", "true");
+        el("weights-toggle-btn").textContent = "Weights & Filters ▴";
+        switchTab("search");
+        el("search-input").focus();
+      });
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    meta.textContent = `Explorer error: ${err.message}`;
+  }
+}
+
+/* ── Analytics ─────────────────────────────────────────────────────────── */
+function renderBarList(containerId, items, isMod = false) {
+  const box = el(containerId);
+  if (!items || items.length === 0) {
+    box.innerHTML = `<span style="color:var(--text-muted);font-size:0.8rem;">No indexed data yet.</span>`;
+    return;
+  }
+  const maxChunks = Math.max(...items.map((i) => i.chunk_count), 1);
+  box.innerHTML = items
+    .map(
+      (i) => `
+      <div class="bar-row">
+        <span class="mono">${escapeHtml(i.key)}</span>
+        <div class="bar-track"><div class="bar-fill ${isMod ? "is-mod" : ""}" style="width:${(i.chunk_count / maxChunks) * 100}%"></div></div>
+        <span class="bar-meta">${i.chunk_count} chunk${i.chunk_count === 1 ? "" : "s"}</span>
+      </div>`
+    )
+    .join("");
+}
+
+async function fetchAnalytics() {
+  try {
+    const res = await fetch("/api/analytics");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+    el("an-queries").textContent = String(data.total_queries ?? 0);
+    el("an-zero-hits").textContent = String(data.zero_hit_queries ?? 0);
+    el("an-p50").textContent = `${Number(data.p50_ms || 0).toFixed(2)} ms`;
+    el("an-p95").textContent = `${Number(data.p95_ms || 0).toFixed(2)} ms`;
+
+    renderBarList("an-by-modality", data.by_modality || [], true);
+    renderBarList("an-by-extension", data.by_extension || [], false);
+
+    const tbody = el("an-recent-tbody");
+    const recent = data.recent_queries || [];
+    if (recent.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:20px;">No searches logged yet.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = "";
+    recent.forEach((q) => {
+      const tr = document.createElement("tr");
+      tr.className = "is-clickable";
+      tr.innerHTML = `
+        <td class="cell-path">${escapeHtml(q.query)}</td>
+        <td><span class="modality-tag">${escapeHtml(q.modality)}</span></td>
+        <td class="num">${q.hit_count}</td>
+        <td class="num">${Number(q.total_ms).toFixed(2)} ms</td>
+        <td class="mono">${q.reranked ? "yes" : "no"}</td>
+      `;
+      tr.addEventListener("click", () => {
+        el("search-input").value = q.query;
+        handleSearch();
+      });
+      tbody.appendChild(tr);
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+/* ── Lightbox ──────────────────────────────────────────────────────────── */
 function openLightbox(filePath, label) {
-  lastFocusedBeforeLightbox = document.activeElement;
+  lastFocusedBeforeModal = document.activeElement;
   el("lightbox-img").src = `/api/file?path=${encodeURIComponent(filePath)}`;
   el("lightbox-img").alt = label || filePath;
   el("lightbox-caption").textContent = label || filePath;
@@ -631,20 +944,48 @@ function openLightbox(filePath, label) {
 function closeLightbox() {
   el("lightbox").hidden = true;
   el("lightbox-img").src = "";
-  if (lastFocusedBeforeLightbox && typeof lastFocusedBeforeLightbox.focus === "function") {
-    lastFocusedBeforeLightbox.focus();
+  if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
+    lastFocusedBeforeModal.focus();
   }
-  lastFocusedBeforeLightbox = null;
+  lastFocusedBeforeModal = null;
 }
 
+/* ── Event Wiring ──────────────────────────────────────────────────────── */
 function wireEvents() {
   el("ingest-form").addEventListener("submit", handleIngest);
   el("watch-btn").addEventListener("click", handleWatchToggle);
   el("clear-btn").addEventListener("click", handleClearIndex);
 
+  el("tab-search").addEventListener("click", () => switchTab("search"));
+  el("tab-explorer").addEventListener("click", () => switchTab("explorer"));
+  el("tab-analytics").addEventListener("click", () => switchTab("analytics"));
+
+  el("exp-refresh-btn").addEventListener("click", fetchExplorer);
+  el("exp-modality").addEventListener("change", fetchExplorer);
+
   el("search-form").addEventListener("submit", handleSearch);
   el("ask-btn").addEventListener("click", handleAsk);
   el("rag-close-btn").addEventListener("click", closeRagDrawer);
+
+  el("session-select").addEventListener("change", (ev) => {
+    const val = ev.target.value;
+    loadSession(val ? Number(val) : null);
+  });
+  el("new-session-btn").addEventListener("click", () => loadSession(null));
+  el("export-session-btn").addEventListener("click", () => {
+    if (!state.activeSessionId) return;
+    window.location.href = `/api/sessions/${encodeURIComponent(state.activeSessionId)}/export`;
+  });
+  el("delete-session-btn").addEventListener("click", async () => {
+    if (!state.activeSessionId) return;
+    const res = await fetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      await loadSession(null);
+      await fetchSessions();
+    }
+  });
 
   el("rag-answer").addEventListener("click", (ev) => {
     const chip = ev.target.closest("[data-cite-index]");
@@ -672,7 +1013,7 @@ function wireEvents() {
     const opening = drawer.hidden;
     drawer.hidden = !opening;
     el("weights-toggle-btn").setAttribute("aria-expanded", String(opening));
-    el("weights-toggle-btn").textContent = opening ? "Hybrid Weights ▴" : "Hybrid Weights ▾";
+    el("weights-toggle-btn").textContent = opening ? "Weights & Filters ▴" : "Weights & Filters ▾";
   });
 
   const bindSlider = (id, valId, cb, digits = 2) => {
@@ -690,9 +1031,16 @@ function wireEvents() {
   bindSlider("weight-clip", "weight-clip-val", (n) => { state.weights.clip = n; });
   bindSlider("top-k-range", "top-k-val", (n) => { state.topK = n; }, 0);
 
+  el("mmr-range").addEventListener("input", () => {
+    const n = Number(el("mmr-range").value);
+    state.mmrLambda = n;
+    el("mmr-val").textContent = n >= 1.0 ? "Off" : n.toFixed(1);
+  });
+
   el("weights-reset-btn").addEventListener("click", () => {
     state.weights = { bm25: 1.0, dense: 1.0, clip: 0.6 };
     state.topK = 8;
+    state.mmrLambda = 1.0;
     el("weight-bm25").value = "1.0";
     el("weight-bm25-val").textContent = "1.00";
     el("weight-dense").value = "1.0";
@@ -701,7 +1049,17 @@ function wireEvents() {
     el("weight-clip-val").textContent = "0.60";
     el("top-k-range").value = "8";
     el("top-k-val").textContent = "8";
+    el("mmr-range").value = "1.0";
+    el("mmr-val").textContent = "Off";
+    el("filter-extensions").value = "";
+    el("filter-prefix").value = "";
+    el("filter-max-per-file").value = "";
     el("image-query-input").value = "";
+  });
+
+  el("context-close-btn").addEventListener("click", closeContextModal);
+  el("context-modal").addEventListener("click", (ev) => {
+    if (ev.target === el("context-modal")) closeContextModal();
   });
 
   el("lightbox-close-btn").addEventListener("click", closeLightbox);
@@ -711,7 +1069,9 @@ function wireEvents() {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (!el("lightbox").hidden) {
+      if (!el("context-modal").hidden) {
+        closeContextModal();
+      } else if (!el("lightbox").hidden) {
         closeLightbox();
       } else if (!el("rag-drawer").hidden) {
         closeRagDrawer();
@@ -720,8 +1080,9 @@ function wireEvents() {
       return;
     }
     const tag = document.activeElement?.tagName;
-    if (ev.key === "/" && tag !== "INPUT" && tag !== "TEXTAREA") {
+    if (ev.key === "/" && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
       ev.preventDefault();
+      switchTab("search");
       el("search-input").focus();
       return;
     }

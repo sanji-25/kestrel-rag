@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Query, State},
+    extract::{Path as AxumPath, Query, State},
     http::{header, StatusCode, Uri},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -20,7 +20,9 @@ use tokio_stream::StreamExt;
 
 use crate::embedder::Embedder;
 use crate::ingest::{ingest_directory, WatchManager};
-use crate::rag::{stream_rag_response, LlmConfig};
+use crate::rag::{
+    contextualize_query, export_session_markdown, stream_rag_response, HistoryTurn, LlmConfig,
+};
 use crate::search::{execute_search, validate_path_in_roots, SearchRequest};
 use crate::store::Store;
 
@@ -44,6 +46,15 @@ pub struct DirectoryRequest {
 #[derive(Debug, Deserialize)]
 pub struct FileQuery {
     pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FilesListQuery {
+    pub modality: Option<String>,
+    pub ext: Option<String>,
+    pub prefix: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +84,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/search", post(search_handler))
         .route("/api/ask", post(ask_handler))
         .route("/api/file", get(file_handler))
+        .route("/api/files", get(files_list_handler))
+        .route("/api/chunk/{id}", get(chunk_context_handler))
+        .route("/api/analytics", get(analytics_handler))
+        .route("/api/sessions", get(sessions_list_handler))
+        .route("/api/sessions/{id}", get(session_get_handler).delete(session_delete_handler))
+        .route("/api/sessions/{id}/export", get(session_export_handler))
         .route("/api/index", delete(clear_index_handler))
         .fallback(static_handler)
         .with_state(state)
@@ -194,7 +211,18 @@ async fn search_handler(
         .await;
 
     match result {
-        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Ok(resp)) => {
+            if let Err(err) = state.store.record_search(
+                &resp.query,
+                &resp.modality,
+                resp.hits.len(),
+                resp.latency.total_ms,
+                resp.reranked,
+            ) {
+                tracing::warn!(error = %err, "failed recording search analytics");
+            }
+            Json(resp).into_response()
+        }
         Ok(Err(err)) => search_error_response(err),
         Err(err) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -205,12 +233,50 @@ async fn search_handler(
 
 async fn ask_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<SearchRequest>,
+    Json(mut req): Json<SearchRequest>,
 ) -> Response {
     let query = req.query.trim().to_string();
     if query.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "query must not be empty");
     }
+
+    // Resolve or create persistent conversation session and gather prior turns.
+    let (session_id, history) = if let Some(sid) = req.session_id {
+        match state.store.get_session_messages(sid) {
+            Ok(Some((_, msgs))) => {
+                let turns: Vec<HistoryTurn> = msgs
+                    .into_iter()
+                    .map(|m| HistoryTurn {
+                        role: m.role,
+                        content: m.content,
+                    })
+                    .collect();
+                (sid, turns)
+            }
+            Ok(None) => return json_error(StatusCode::NOT_FOUND, "session not found"),
+            Err(err) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed loading session: {err}"),
+                );
+            }
+        }
+    } else {
+        let title: String = query.chars().take(72).collect();
+        match state.store.create_session(&title) {
+            Ok(s) => (s.id, Vec::new()),
+            Err(err) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed creating session: {err}"),
+                );
+            }
+        }
+    };
+
+    // Use contextualized follow-up query for retrieval while keeping clean original prompt text.
+    let retrieval_query = contextualize_query(&query, &history);
+    req.query = retrieval_query;
 
     let store = Arc::clone(&state.store);
     let embedder = Arc::clone(&state.embedder);
@@ -228,10 +294,33 @@ async fn ask_handler(
         }
     };
 
+    if let Err(err) = state
+        .store
+        .append_message(session_id, "user", &query, None, None, None)
+    {
+        tracing::warn!(error = %err, session_id, "failed persisting user RAG message");
+    }
+    let _ = state.store.record_search(
+        &query,
+        &search_resp.modality,
+        search_resp.hits.len(),
+        search_resp.latency.total_ms,
+        search_resp.reranked,
+    );
+
     let (tx, rx) = mpsc::channel(64);
     let llm_config = state.llm_config.clone();
+    let store_for_stream = Arc::clone(&state.store);
     tokio::spawn(async move {
-        stream_rag_response(query, search_resp, llm_config, tx).await;
+        stream_rag_response(
+            query,
+            search_resp,
+            llm_config,
+            history,
+            Some((session_id, store_for_stream)),
+            tx,
+        )
+        .await;
     });
 
     let stream = ReceiverStream::new(rx).map(|msg| {
@@ -323,6 +412,150 @@ async fn file_handler(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed reading file: {err}"),
         ),
+    }
+}
+
+async fn files_list_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FilesListQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0);
+    match state.store.list_files(
+        q.modality.as_deref(),
+        q.ext.as_deref(),
+        q.prefix.as_deref(),
+        limit,
+        offset,
+    ) {
+        Ok((files, total)) => Json(json!({
+            "files": files,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }))
+        .into_response(),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed listing indexed files: {err}"),
+        ),
+    }
+}
+
+async fn chunk_context_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match state.store.get_chunk_context(id) {
+        Ok(Some(ctx)) => Json(ctx).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "chunk not found"),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed loading chunk context: {err}"),
+        ),
+    }
+}
+
+async fn analytics_handler(State(state): State<Arc<AppState>>) -> Response {
+    match state.store.analytics() {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed computing analytics: {err}"),
+        ),
+    }
+}
+
+async fn sessions_list_handler(State(state): State<Arc<AppState>>) -> Response {
+    match state.store.list_sessions(50) {
+        Ok(sessions) => Json(json!({ "sessions": sessions })).into_response(),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed listing sessions: {err}"),
+        ),
+    }
+}
+
+async fn session_get_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match state.store.get_session_messages(id) {
+        Ok(Some((session, messages))) => Json(json!({
+            "session": session,
+            "messages": messages,
+        }))
+        .into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "session not found"),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed loading session: {err}"),
+        ),
+    }
+}
+
+async fn session_delete_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match state.store.delete_session(id) {
+        Ok(true) => Json(json!({ "deleted": true, "id": id })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "session not found"),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed deleting session: {err}"),
+        ),
+    }
+}
+
+async fn session_export_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match state.store.get_session_messages(id) {
+        Ok(Some((session, messages))) => {
+            let markdown = export_session_markdown(&session.title, &messages);
+            let slug = slugify_filename(&session.title);
+            let disposition = format!("attachment; filename=\"kestrel-{slug}.md\"");
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/markdown; charset=utf-8".to_string()),
+                    (header::CONTENT_DISPOSITION, disposition),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                ],
+                markdown,
+            )
+                .into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "session not found"),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed exporting session: {err}"),
+        ),
+    }
+}
+
+fn slugify_filename(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "session".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -682,5 +915,203 @@ mod tests {
         assert_eq!(cleared["cleared"], true);
         assert_eq!(cleared["index"]["file_count"], 0);
         assert_eq!(cleared["index"]["chunk_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn explorer_context_analytics_and_multi_turn_session_apis() {
+        let (app, _data_dir, _static_dir) = test_app();
+        let corpus_dir = tempfile::tempdir().unwrap();
+        let code_file = corpus_dir.path().join("engine.rs");
+        fs::write(
+            &code_file,
+            "pub fn alpha() {\n    // sqlite wal store\n}\n\npub fn beta() {\n    // hybrid rrf\n}\n",
+        )
+        .unwrap();
+        let md_file = corpus_dir.path().join("notes.md");
+        fs::write(&md_file, "# Notes\nFollow-up notes on sqlite wal.\n").unwrap();
+
+        // Ingest corpus.
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ingest")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "directory": corpus_dir.path() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Explorer /api/files?ext=rs
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/files?ext=rs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let files_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(files_json["total"], 1);
+        assert_eq!(files_json["files"][0]["extension"], "rs");
+
+        // Search with scope + MMR diversity + max_per_file.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/search")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "query": "sqlite wal",
+                            "extensions": ["rs", "md"],
+                            "max_per_file": 1,
+                            "mmr_lambda": 0.7,
+                            "top_k": 5
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let srch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(srch["hits"].as_array().unwrap().len() >= 1);
+        let first_chunk_id = srch["hits"][0]["chunk_id"].as_i64().unwrap();
+
+        // Chunk context /api/chunk/{id}
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/chunk/{first_chunk_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let ctx_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ctx_json["chunk"]["id"], first_chunk_id);
+
+        // Multi-turn /api/ask creating a session then continuing it.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ask")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "query": "How does SQLite WAL work?", "top_k": 2 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse1 = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
+            .to_string();
+        assert!(sse1.contains("\"session_id\":"));
+
+        // Fetch sessions list.
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/sessions").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let sess_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let sid = sess_json["sessions"][0]["id"].as_i64().unwrap();
+        assert_eq!(sess_json["sessions"][0]["message_count"], 2);
+
+        // Follow-up turn on same session_id.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ask")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "query": "Tell me more about it",
+                            "session_id": sid,
+                            "top_k": 2
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse2 = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
+            .to_string();
+        assert!(sse2.contains("Prior Conversation:"));
+
+        // Export Markdown.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{sid}/export"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/markdown"));
+        let md = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
+            .to_string();
+        assert!(md.contains("How does SQLite WAL work?"));
+        assert!(md.contains("Tell me more about it"));
+
+        // Analytics includes recorded searches.
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/analytics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let analytics: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(analytics["total_queries"].as_u64().unwrap() >= 3);
+        assert_eq!(analytics["total_files"], 2);
+
+        // Delete session.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/sessions/{sid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

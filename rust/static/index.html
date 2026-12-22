@@ -76,7 +76,15 @@
       <div id="ingest-feedback" class="ingest-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></div>
     </section>
 
-    <main id="workspace" class="workspace">
+    <nav class="tab-bar" aria-label="Console views">
+      <div class="tab-bar-inner" role="tablist">
+        <button id="tab-search" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="workspace">Search &amp; Ask</button>
+        <button id="tab-explorer" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="explorer-view">Corpus Explorer</button>
+        <button id="tab-analytics" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="analytics-view">Analytics</button>
+      </div>
+    </nav>
+
+    <main id="workspace" class="workspace" role="tabpanel" aria-labelledby="tab-search">
       <section class="search-column" aria-label="Hybrid search">
         <div class="search-panel">
           <form id="search-form" class="search-row" role="search">
@@ -112,7 +120,7 @@
                 <span>Rerank</span>
               </label>
               <button id="weights-toggle-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="weights-drawer">
-                Hybrid Weights ▾
+                Weights &amp; Filters ▾
               </button>
             </div>
           </div>
@@ -148,6 +156,34 @@
                 <span id="top-k-val" class="slider-val">8</span>
               </div>
               <input id="top-k-range" type="range" min="1" max="20" step="1" value="8" />
+            </div>
+
+            <div class="slider-field">
+              <div class="slider-header">
+                <label class="slider-name" for="mmr-range">MMR Diversity (λ)</label>
+                <span id="mmr-val" class="slider-val">Off</span>
+              </div>
+              <input id="mmr-range" type="range" min="0.2" max="1.0" step="0.1" value="1.0" />
+            </div>
+
+            <div class="scope-filters-row">
+              <div class="scope-field">
+                <label for="filter-extensions">Extensions</label>
+                <input id="filter-extensions" class="text-input mono" type="text" placeholder="rs, md, pdf" spellcheck="false" />
+              </div>
+              <div class="scope-field">
+                <label for="filter-prefix">Path contains</label>
+                <input id="filter-prefix" class="text-input mono" type="text" placeholder="/src/" spellcheck="false" />
+              </div>
+              <div class="scope-field scope-field-sm">
+                <label for="filter-max-per-file">Max / file</label>
+                <select id="filter-max-per-file" class="text-input mono">
+                  <option value="">Any</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                </select>
+              </div>
             </div>
 
             <div class="image-query-row">
@@ -203,7 +239,19 @@
           </div>
           <button id="rag-close-btn" class="btn btn-ghost" type="button" aria-label="Close Ask panel">Close</button>
         </div>
+
+        <div class="rag-session-bar">
+          <label class="sr-only" for="session-select">Conversation thread</label>
+          <select id="session-select" class="text-input mono session-select">
+            <option value="">New thread</option>
+          </select>
+          <button id="new-session-btn" class="btn btn-ghost" type="button" title="Start a fresh multi-turn thread">New</button>
+          <button id="export-session-btn" class="btn btn-ghost" type="button" disabled title="Export thread as Markdown">Export</button>
+          <button id="delete-session-btn" class="btn btn-danger-ghost" type="button" disabled title="Delete current thread">Delete</button>
+        </div>
+
         <div class="rag-body">
+          <div id="rag-history" class="rag-history" hidden></div>
           <p id="rag-query-display" class="rag-query-label"></p>
           <div id="rag-error" class="error-banner" hidden></div>
           <div id="rag-answer" class="rag-answer"></div>
@@ -218,6 +266,108 @@
         </div>
       </aside>
     </main>
+
+    <section id="explorer-view" class="panel-view" hidden role="tabpanel" aria-labelledby="tab-explorer">
+      <div class="panel-toolbar">
+        <div class="scope-field scope-field-sm">
+          <label for="exp-modality">Modality</label>
+          <select id="exp-modality" class="text-input">
+            <option value="all">All</option>
+            <option value="code">Code</option>
+            <option value="markdown">Markdown</option>
+            <option value="pdf">PDF</option>
+            <option value="image">Image</option>
+            <option value="text">Text</option>
+          </select>
+        </div>
+        <div class="scope-field scope-field-sm">
+          <label for="exp-ext">Extension</label>
+          <input id="exp-ext" class="text-input mono" type="text" placeholder="rs" spellcheck="false" />
+        </div>
+        <div class="scope-field">
+          <label for="exp-prefix">Path contains</label>
+          <input id="exp-prefix" class="text-input mono" type="text" placeholder="src/" spellcheck="false" />
+        </div>
+        <button id="exp-refresh-btn" class="btn btn-secondary" type="button">Filter</button>
+      </div>
+      <div id="explorer-meta" class="results-meta"></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Path</th>
+              <th>Modality</th>
+              <th>Ext</th>
+              <th class="num">Chunks</th>
+              <th class="num">Size</th>
+              <th>SHA-256</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="explorer-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="analytics-view" class="panel-view" hidden role="tabpanel" aria-labelledby="tab-analytics">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">Total Queries</span>
+          <span id="an-queries" class="kpi-value">0</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Zero-Hit Queries</span>
+          <span id="an-zero-hits" class="kpi-value">0</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Latency p50</span>
+          <span id="an-p50" class="kpi-value">0.0 ms</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Latency p95</span>
+          <span id="an-p95" class="kpi-value">0.0 ms</span>
+        </div>
+      </div>
+
+      <div class="analytics-grid">
+        <div class="analytics-card">
+          <h2 class="analytics-heading">Chunks by Modality</h2>
+          <div id="an-by-modality" class="bar-list"></div>
+        </div>
+        <div class="analytics-card">
+          <h2 class="analytics-heading">Chunks by Extension</h2>
+          <div id="an-by-extension" class="bar-list"></div>
+        </div>
+      </div>
+
+      <div class="analytics-card">
+        <h2 class="analytics-heading">Recent Queries (click to re-run)</h2>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Query</th>
+                <th>Modality</th>
+                <th class="num">Hits</th>
+                <th class="num">Latency</th>
+                <th>Reranked</th>
+              </tr>
+            </thead>
+            <tbody id="an-recent-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="context-modal" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="Neighboring chunk context">
+    <div class="lightbox-inner context-modal-inner">
+      <div class="lightbox-meta">
+        <span id="context-modal-title">Chunk Context</span>
+        <button id="context-close-btn" class="btn btn-secondary" type="button">Close</button>
+      </div>
+      <div id="context-modal-body" class="context-body"></div>
+    </div>
   </div>
 
   <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="Image preview">
