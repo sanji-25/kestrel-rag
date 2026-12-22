@@ -202,7 +202,7 @@ function updateWatchUi() {
       removeBtn.type = "button";
       removeBtn.className = "watch-chip-remove";
       removeBtn.setAttribute("aria-label", `Stop watching ${w.directory}`);
-      removeBtn.textContent = "×";
+      removeBtn.innerHTML = `<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>`;
       removeBtn.addEventListener("click", () => stopWatchDir(w.directory));
       chip.appendChild(removeBtn);
       watchList.appendChild(chip);
