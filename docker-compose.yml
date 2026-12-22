@@ -1,0 +1,20 @@
+services:
+  kestrel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8090"
+      KESTREL_EMBEDDER: "${KESTREL_EMBEDDER:-fastembed}"
+      KESTREL_PRELOAD_MODELS: "${KESTREL_PRELOAD_MODELS:-0}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LLM_MODEL: "${LLM_MODEL:-llama3.2}"
+    volumes:
+      - kestrel_data:/data
+    restart: unless-stopped
+
+volumes:
+  kestrel_data:

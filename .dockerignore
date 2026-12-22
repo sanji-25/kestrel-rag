@@ -1,0 +1,12 @@
+.git
+.gitignore
+.venv
+data
+.fastembed_cache
+rust/target
+model_prep/artifacts
+**/__pycache__
+*.db
+*.db-wal
+*.db-shm
+*.pyc

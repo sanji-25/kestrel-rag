@@ -95,6 +95,30 @@ By default, `POST /api/ask` works completely offline by streaming a deterministi
 LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=llama3.2 make dev
 ```
 
+### 5. Single-Container Docker Deployment
+
+The multi-stage [Dockerfile](Dockerfile) compiles the Rust binary once, runs as a non-root user (`kestrel`), persists SQLite WAL + ONNX model cache under `/data`, and copies `rust/static/` in the final layer so UI-only edits rebuild in seconds.
+
+```bash
+# Local Compose (binds 127.0.0.1:8090 by default with persistent kestrel_data volume)
+docker compose up --build
+
+# Lightweight offline demo (no ONNX model downloads)
+KESTREL_EMBEDDER=mock docker compose up --build
+
+# Standalone image build & run with a mounted host corpus (read-only)
+docker build -t kestrel:local .
+docker run --rm -p 127.0.0.1:8090:8090 \
+  -v kestrel_data:/data \
+  -v /path/to/docs:/corpus:ro \
+  kestrel:local
+```
+
+**Cloud hosts (Fly.io, Railway, Render, VPS):**
+- Mount a persistent volume at `/data` (holds `kestrel.db` and `models/` cache, `~1.8 GB` for real ONNX models).
+- Size memory at **2–4 GB RAM** for `KESTREL_EMBEDDER=fastembed`, or **512 MB** for `KESTREL_EMBEDDER=mock`.
+- **Security before public exposure:** `POST /api/ingest`, `POST /api/watch`, and `DELETE /api/index` have no built-in authentication. Place a reverse proxy with auth/TLS (or VPN/private network) in front of the container before binding it to a public URL.
+
 ## HTTP API Reference
 
 | Method | Path | Description |
