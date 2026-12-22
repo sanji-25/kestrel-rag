@@ -275,13 +275,30 @@ function renderWaterfall(latency) {
   card.hidden = false;
 }
 
-function renderEmpty(title, message) {
+function renderEmpty(title, message, showReset = false) {
+  const actionHtml = showReset
+    ? `<div class="empty-actions"><button id="empty-reset-filters-btn" class="btn btn-secondary" type="button">Reset Filters &amp; Retry</button></div>`
+    : "";
   el("results-list").innerHTML = `
     <div class="empty-state">
       <h2>${escapeHtml(title)}</h2>
       <p>${escapeHtml(message)}</p>
+      ${actionHtml}
     </div>
   `;
+  const resetBtn = el("empty-reset-filters-btn");
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => {
+      state.modality = "all";
+      document.querySelectorAll("[data-modality]").forEach((b) => {
+        b.classList.toggle("is-active", b.dataset.modality === "all");
+      });
+      el("weights-reset-btn").click();
+      if (el("search-input").value.trim()) {
+        handleSearch();
+      }
+    });
+  }
 }
 
 function renderHits(hits, query, meta = null) {
@@ -291,9 +308,16 @@ function renderHits(hits, query, meta = null) {
 
   if (!hits || hits.length === 0) {
     metaBar.hidden = true;
+    const hasFilter =
+      state.modality !== "all" ||
+      state.weights.bm25 !== 1.0 ||
+      state.weights.dense !== 1.0 ||
+      state.weights.clip !== 0.6 ||
+      Boolean(el("image-query-input").value.trim());
     renderEmpty(
       "No matching passages",
-      "Try adjusting modality filters, raising hybrid weights, or indexing additional folders."
+      "Try broader keywords, switch modality to All, or index additional directories.",
+      hasFilter
     );
     return;
   }
@@ -319,7 +343,7 @@ function renderHits(hits, query, meta = null) {
     const dense = formatScore(hit.dense_score, 3);
     const clip = formatScore(hit.clip_score, 3);
     const rrf = formatScore(hit.rrf_score, 4);
-    const rerank = formatScore(hit.rerank_score, 3);
+    const rerank = formatScore(hit.rerank_score, 4);
 
     if (bm25 !== null) pills.push(`<span class="score-pill score-bm25">BM25 <strong>${bm25}</strong></span>`);
     if (dense !== null) pills.push(`<span class="score-pill score-dense">Dense <strong>${dense}</strong></span>`);
@@ -341,7 +365,7 @@ function renderHits(hits, query, meta = null) {
         <div class="result-identity">
           <div class="result-path-row">
             <span class="rank-badge">#${idx + 1}</span>
-            <span class="citation-label">${escapeHtml(hit.citation_label)}</span>
+            <span class="citation-label" title="${escapeHtml(hit.citation_label)}">${escapeHtml(hit.citation_label)}</span>
             <span class="modality-tag ${modClass}">${escapeHtml(hit.modality)}</span>
           </div>
           ${hit.heading_or_symbol ? `<div class="result-breadcrumb">${escapeHtml(hit.heading_or_symbol)}</div>` : ""}
@@ -384,17 +408,20 @@ async function handleSearch(event) {
   if (event) event.preventDefault();
   const payload = currentSearchPayload();
   const errBox = el("search-error");
+  const list = el("results-list");
   errBox.hidden = true;
 
   if (!payload.query && !payload.image_path) {
     errBox.hidden = false;
     errBox.textContent = "Enter a search query or provide an indexed image path.";
+    el("search-input").focus();
     return;
   }
 
   const btn = el("search-btn");
   btn.disabled = true;
   btn.textContent = "Searching…";
+  list.setAttribute("aria-busy", "true");
   try {
     const res = await fetch("/api/search", {
       method: "POST",
@@ -409,6 +436,7 @@ async function handleSearch(event) {
     errBox.hidden = false;
     errBox.textContent = `Search error: ${err.message}`;
   } finally {
+    list.setAttribute("aria-busy", "false");
     btn.disabled = false;
     btn.textContent = "Search";
   }
@@ -589,16 +617,24 @@ async function handleAsk() {
   }
 }
 
+let lastFocusedBeforeLightbox = null;
+
 function openLightbox(filePath, label) {
+  lastFocusedBeforeLightbox = document.activeElement;
   el("lightbox-img").src = `/api/file?path=${encodeURIComponent(filePath)}`;
   el("lightbox-img").alt = label || filePath;
   el("lightbox-caption").textContent = label || filePath;
   el("lightbox").hidden = false;
+  el("lightbox-close-btn").focus();
 }
 
 function closeLightbox() {
   el("lightbox").hidden = true;
   el("lightbox-img").src = "";
+  if (lastFocusedBeforeLightbox && typeof lastFocusedBeforeLightbox.focus === "function") {
+    lastFocusedBeforeLightbox.focus();
+  }
+  lastFocusedBeforeLightbox = null;
 }
 
 function wireEvents() {
@@ -675,7 +711,12 @@ function wireEvents() {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (!el("lightbox").hidden) closeLightbox();
+      if (!el("lightbox").hidden) {
+        closeLightbox();
+      } else if (!el("rag-drawer").hidden) {
+        closeRagDrawer();
+        el("ask-btn").focus();
+      }
       return;
     }
     const tag = document.activeElement?.tagName;

@@ -605,7 +605,13 @@ input[type="range"] {
   gap: 10px;
 }
 
+.results-list[aria-busy="true"] {
+  opacity: 0.65;
+  transition: opacity 160ms var(--ease-out);
+}
+
 .result-card {
+  scroll-margin-top: calc(var(--topbar-height) + 16px);
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -638,16 +644,20 @@ input[type="range"] {
   flex-direction: column;
   gap: 3px;
   min-width: 0;
+  flex: 1;
 }
 
 .result-path-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 
 .rank-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 0.7rem;
   font-weight: 600;
@@ -658,14 +668,19 @@ input[type="range"] {
 }
 
 .citation-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 0.84rem;
   font-weight: 600;
   color: var(--text-primary);
-  word-break: break-all;
 }
 
 .modality-tag {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 0.67rem;
   text-transform: uppercase;
@@ -757,12 +772,23 @@ input[type="range"] {
 }
 
 .score-pill {
+  white-space: nowrap;
+  flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 0.7rem;
   padding: 2px 7px;
   border-radius: 4px;
   background: var(--bg-elevated);
   color: var(--text-secondary);
+}
+
+.empty-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+  justify-content: center;
 }
 
 .score-pill strong {

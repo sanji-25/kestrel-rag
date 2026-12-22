@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="Kestrel — Local-first multimodal semantic search and hybrid RAG engine powered by SQLite FTS5, BGE-Small, CLIP-ViT-B-32, and cross-encoder reranking." />
   <title>Kestrel Console — Multimodal Hybrid RAG</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e29a3b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='24' height='24' rx='5' fill='%23111419' stroke='none'/%3E%3Cpath d='M4 17l6-10 4 5 6-7'/%3E%3Cpath d='M14 12l2 7 4-4'/%3E%3Cpath d='M4 17h6l4-5'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles/base.css" />
   <link rel="stylesheet" href="/styles/console.css" />
 </head>
@@ -72,13 +73,14 @@
         <button id="watch-btn" class="btn btn-secondary" type="button" aria-pressed="false">Watch</button>
         <button id="clear-btn" class="btn btn-danger-ghost" type="button">Clear</button>
       </form>
-      <div id="ingest-feedback" class="ingest-feedback" hidden></div>
+      <div id="ingest-feedback" class="ingest-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></div>
     </section>
 
     <main id="workspace" class="workspace">
       <section class="search-column" aria-label="Hybrid search">
         <div class="search-panel">
-          <form id="search-form" class="search-row">
+          <form id="search-form" class="search-row" role="search">
+            <label class="sr-only" for="search-input">Search indexed files, code, PDFs, or images</label>
             <div class="search-input-wrap">
               <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="11" cy="11" r="8"></circle>
@@ -178,11 +180,11 @@
         </section>
 
         <div id="results-meta" class="results-meta" hidden>
-          <span id="results-count-label"></span>
+          <span id="results-count-label" role="status" aria-live="polite" aria-atomic="true"></span>
           <span id="results-config-label" class="mono"></span>
         </div>
 
-        <div id="results-list" class="results-list">
+        <div id="results-list" class="results-list" aria-busy="false">
           <div class="empty-state">
             <h2>Ready to search locally</h2>
             <p>
@@ -197,7 +199,7 @@
         <div class="rag-header">
           <div class="rag-title-group">
             <h2 class="rag-title">Ask Kestrel</h2>
-            <span id="rag-mode-badge" class="mode-badge">Extractive</span>
+            <span id="rag-mode-badge" class="mode-badge" role="status" aria-live="polite" aria-atomic="true">Extractive</span>
           </div>
           <button id="rag-close-btn" class="btn btn-ghost" type="button" aria-label="Close Ask panel">Close</button>
         </div>
