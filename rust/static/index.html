@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Kestrel — Local-first multimodal semantic search and hybrid RAG engine powered by SQLite FTS5, BGE-Small, CLIP-ViT-B-32, and cross-encoder reranking." />
+  <title>Kestrel Console — Multimodal Hybrid RAG</title>
+  <link rel="stylesheet" href="/styles/base.css" />
+  <link rel="stylesheet" href="/styles/console.css" />
+</head>
+<body>
+  <div class="console-shell">
+    <header class="topbar" role="banner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 17l7-10 4 5 7-8" />
+            <path d="M14 12l2 8 5-4" />
+            <path d="M3 17h7l4-5" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">Kestrel</h1>
+          <p class="brand-subtitle">Hybrid BM25 · BGE-Small · CLIP · Cross-Encoder RAG</p>
+        </div>
+        <div class="status-cluster">
+          <span id="health-pill" class="status-pill" title="Engine health and embedding backend">
+            <span class="status-dot"></span>
+            <span id="health-label">Connecting…</span>
+          </span>
+          <span id="watch-pill" class="status-pill" hidden title="Live filesystem watcher status">
+            <span class="status-dot"></span>
+            <span id="watch-label">Watching</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="telemetry-strip" aria-label="Index telemetry">
+        <div class="telemetry-item">
+          <span class="telemetry-label">Files</span>
+          <span id="stat-files" class="telemetry-value">0</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">Chunks</span>
+          <span id="stat-chunks" class="telemetry-value">0</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">Images</span>
+          <span id="stat-images" class="telemetry-value">0</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="telemetry-label">SQLite</span>
+          <span id="stat-db-size" class="telemetry-value">0 KB</span>
+        </div>
+      </div>
+    </header>
+
+    <section class="ingest-bar" aria-label="Directory ingestion controls">
+      <form id="ingest-form" class="ingest-form">
+        <label class="ingest-label" for="ingest-dir-input">Corpus</label>
+        <div class="path-input-wrap">
+          <input
+            id="ingest-dir-input"
+            class="text-input mono"
+            type="text"
+            placeholder="/path/to/repository-or-docs"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <button id="ingest-btn" class="btn btn-primary" type="submit">Index</button>
+        <button id="watch-btn" class="btn btn-secondary" type="button" aria-pressed="false">Watch</button>
+        <button id="clear-btn" class="btn btn-danger-ghost" type="button">Clear</button>
+      </form>
+      <div id="ingest-feedback" class="ingest-feedback" hidden></div>
+    </section>
+
+    <main id="workspace" class="workspace">
+      <section class="search-column" aria-label="Hybrid search">
+        <div class="search-panel">
+          <form id="search-form" class="search-row">
+            <div class="search-input-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+              <input
+                id="search-input"
+                class="search-input"
+                type="search"
+                placeholder="Search code, Markdown, PDFs, or describe an image…"
+                autocomplete="off"
+              />
+              <span class="kbd-hint" aria-hidden="true">/</span>
+            </div>
+            <button id="search-btn" class="btn btn-primary" type="submit">Search</button>
+            <button id="ask-btn" class="btn btn-secondary" type="button" title="Stream grounded RAG answer with citations (Ctrl/Cmd+Enter)">Ask (RAG)</button>
+          </form>
+
+          <div class="controls-row">
+            <div class="segmented" role="group" aria-label="Modality filter">
+              <button id="mod-all" class="chip is-active" type="button" data-modality="all">All</button>
+              <button id="mod-text" class="chip" type="button" data-modality="text">Code &amp; Docs</button>
+              <button id="mod-image" class="chip" type="button" data-modality="image">Images</button>
+            </div>
+
+            <div class="control-toggles">
+              <label class="toggle-label" for="rerank-toggle">
+                <input id="rerank-toggle" class="toggle-input" type="checkbox" checked />
+                <span>Rerank</span>
+              </label>
+              <button id="weights-toggle-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="weights-drawer">
+                Hybrid Weights ▾
+              </button>
+            </div>
+          </div>
+
+          <div id="weights-drawer" class="weights-drawer" hidden>
+            <div class="slider-field">
+              <div class="slider-header">
+                <label class="slider-name" for="weight-bm25">BM25 Lexical</label>
+                <span id="weight-bm25-val" class="slider-val">1.00</span>
+              </div>
+              <input id="weight-bm25" class="slider-bm25" type="range" min="0" max="2" step="0.1" value="1.0" />
+            </div>
+
+            <div class="slider-field">
+              <div class="slider-header">
+                <label class="slider-name" for="weight-dense">Dense (BGE-Small)</label>
+                <span id="weight-dense-val" class="slider-val">1.00</span>
+              </div>
+              <input id="weight-dense" class="slider-dense" type="range" min="0" max="2" step="0.1" value="1.0" />
+            </div>
+
+            <div class="slider-field">
+              <div class="slider-header">
+                <label class="slider-name" for="weight-clip">CLIP (ViT-B-32)</label>
+                <span id="weight-clip-val" class="slider-val">0.60</span>
+              </div>
+              <input id="weight-clip" class="slider-clip" type="range" min="0" max="2" step="0.1" value="0.6" />
+            </div>
+
+            <div class="slider-field">
+              <div class="slider-header">
+                <label class="slider-name" for="top-k-range">Top K</label>
+                <span id="top-k-val" class="slider-val">8</span>
+              </div>
+              <input id="top-k-range" type="range" min="1" max="20" step="1" value="8" />
+            </div>
+
+            <div class="image-query-row">
+              <label for="image-query-input">Optional Image Path (CLIP image-to-image / image-to-code):</label>
+              <input id="image-query-input" class="text-input mono" type="text" placeholder="/indexed/root/diagram.png" spellcheck="false" />
+              <button id="weights-reset-btn" class="btn btn-ghost" type="button">Reset</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="search-error" class="error-banner" hidden></div>
+
+        <section id="waterfall-card" class="waterfall-card" hidden aria-label="Retrieval latency waterfall">
+          <div class="waterfall-header">
+            <span class="waterfall-title">Stage Latency Waterfall</span>
+            <span id="wf-total-label" class="waterfall-total">0.00 ms</span>
+          </div>
+          <div class="waterfall-bar" role="img" aria-label="Proportional stage latency breakdown">
+            <div id="wf-seg-embed" class="wf-seg wf-embed" style="width: 0%"></div>
+            <div id="wf-seg-bm25" class="wf-seg wf-bm25" style="width: 0%"></div>
+            <div id="wf-seg-vector" class="wf-seg wf-vector" style="width: 0%"></div>
+            <div id="wf-seg-rerank" class="wf-seg wf-rerank" style="width: 0%"></div>
+          </div>
+          <div class="waterfall-legend">
+            <span class="legend-item"><span class="legend-swatch wf-embed"></span>embed <strong id="wf-embed-ms">0.0</strong>ms</span>
+            <span class="legend-item"><span class="legend-swatch wf-bm25"></span>bm25 <strong id="wf-bm25-ms">0.0</strong>ms</span>
+            <span class="legend-item"><span class="legend-swatch wf-vector"></span>vector <strong id="wf-vector-ms">0.0</strong>ms</span>
+            <span class="legend-item"><span class="legend-swatch wf-rerank"></span>rerank <strong id="wf-rerank-ms">0.0</strong>ms</span>
+          </div>
+        </section>
+
+        <div id="results-meta" class="results-meta" hidden>
+          <span id="results-count-label"></span>
+          <span id="results-config-label" class="mono"></span>
+        </div>
+
+        <div id="results-list" class="results-list">
+          <div class="empty-state">
+            <h2>Ready to search locally</h2>
+            <p>
+              Point Kestrel at a local codebase, docs folder, PDF archive, or image directory above and click <strong>Index</strong>.
+              Everything runs inside a single SQLite WAL + FTS5 database with zero external vector servers.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <aside id="rag-drawer" class="rag-drawer" hidden aria-label="Grounded RAG answer">
+        <div class="rag-header">
+          <div class="rag-title-group">
+            <h2 class="rag-title">Ask Kestrel</h2>
+            <span id="rag-mode-badge" class="mode-badge">Extractive</span>
+          </div>
+          <button id="rag-close-btn" class="btn btn-ghost" type="button" aria-label="Close Ask panel">Close</button>
+        </div>
+        <div class="rag-body">
+          <p id="rag-query-display" class="rag-query-label"></p>
+          <div id="rag-error" class="error-banner" hidden></div>
+          <div id="rag-answer" class="rag-answer"></div>
+          <div id="rag-citations-section" class="rag-citations" hidden>
+            <span class="rag-section-label">Cited Sources</span>
+            <div id="rag-citations-list"></div>
+          </div>
+          <details id="rag-prompt-details" class="prompt-details" hidden>
+            <summary>Inspect Grounded Prompt Payload</summary>
+            <pre id="rag-prompt-pre"></pre>
+          </details>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="Image preview">
+    <div class="lightbox-inner">
+      <img id="lightbox-img" src="" alt="" />
+      <div class="lightbox-meta">
+        <span id="lightbox-caption"></span>
+        <button id="lightbox-close-btn" class="btn btn-secondary" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+# Rust build artifacts
+rust/target/
+target/
+
+# Local SQLite database & WAL files
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# ONNX model caches & exported artifacts
+.fastembed_cache/
+model_prep/artifacts/
+*.onnx
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+*.swp
+.env

@@ -1,0 +1,38 @@
+[package]
+name = "kestrel"
+version = "0.1.0"
+edition = "2021"
+description = "Kestrel — local-first multimodal semantic search and hybrid RAG engine"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+bytes = "1.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+fastembed = { version = "8.0", default-features = true }
+futures-util = "0.3"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+lopdf = "0.48"
+mime_guess = "2.0"
+notify = "9.0"
+notify-debouncer-mini = "0.8"
+rayon = "1.10"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+walkdir = "3.1"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3.17"
+tower = { version = "0.5", features = ["util"] }
