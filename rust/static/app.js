@@ -8,6 +8,8 @@ const state = {
   maxPerFile: null,
   watching: false,
   watchedDir: null,
+  watchers: [],
+  presets: [],
   clearArmed: false,
   clearTimer: null,
   lastHits: [],
@@ -18,6 +20,41 @@ const state = {
 
 const el = (id) => document.getElementById(id);
 let lastFocusedBeforeModal = null;
+
+async function consumeSse(res, onEvent) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const dispatchBlock = (block) => {
+    let eventName = "message";
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) eventName = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    }
+    if (dataLines.length === 0) return;
+    onEvent(eventName, dataLines.join("\n"));
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary;
+    while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      dispatchBlock(block);
+    }
+  }
+  if (buffer.trim()) dispatchBlock(buffer);
+}
+
+function normalizePathInput(raw) {
+  const trimmed = (raw || "").trim();
+  return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+}
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
@@ -102,13 +139,19 @@ async function fetchHealth() {
     el("stat-db-size").textContent = formatBytes(data.index?.db_size_bytes ?? 0);
 
     const watch = data.watcher || {};
-    state.watching = Boolean(watch.active);
-    state.watchedDir = watch.directory || null;
+    state.watchers = Array.isArray(watch.watchers)
+      ? watch.watchers
+      : watch.active && watch.directory
+        ? [{ directory: watch.directory, events_processed: watch.events_processed || 0 }]
+        : [];
+    state.watching = state.watchers.length > 0;
+    state.watchedDir = state.watchers[0]?.directory || null;
     updateWatchUi();
 
     const dirInput = el("ingest-dir-input");
     if (!dirInput.value && data.index?.roots?.length > 0) {
       dirInput.value = data.index.roots[0];
+      updateWatchButtonForInput();
     }
   } catch (err) {
     pill.classList.remove("is-healthy");
@@ -118,24 +161,88 @@ async function fetchHealth() {
   }
 }
 
+function isInputWatched() {
+  const target = normalizePathInput(el("ingest-dir-input").value);
+  if (!target) return false;
+  return state.watchers.some((w) => normalizePathInput(w.directory) === target);
+}
+
+function updateWatchButtonForInput() {
+  const watchBtn = el("watch-btn");
+  const watchingCurrent = isInputWatched();
+  watchBtn.textContent = watchingCurrent ? "Stop Watch" : "Watch";
+  watchBtn.classList.toggle("is-active", watchingCurrent);
+  watchBtn.setAttribute("aria-pressed", String(watchingCurrent));
+}
+
 function updateWatchUi() {
   const watchPill = el("watch-pill");
   const watchLabel = el("watch-label");
-  const watchBtn = el("watch-btn");
-  if (state.watching) {
+  const watchList = el("watch-list");
+
+  if (state.watchers.length > 0) {
     watchPill.hidden = false;
     watchPill.classList.add("is-watching");
-    const folder = state.watchedDir ? state.watchedDir.split("/").pop() : "active";
-    watchLabel.textContent = `Watching · ${folder}`;
-    watchBtn.textContent = "Stop Watch";
-    watchBtn.classList.add("is-active");
-    watchBtn.setAttribute("aria-pressed", "true");
+    if (state.watchers.length === 1) {
+      const folder = state.watchers[0].directory.split("/").pop() || "active";
+      watchLabel.textContent = `Watching · ${folder}`;
+    } else {
+      watchLabel.textContent = `Watching · ${state.watchers.length} dirs`;
+    }
+
+    watchList.hidden = false;
+    watchList.innerHTML = `<span class="watch-list-label">Watching</span>`;
+    state.watchers.forEach((w) => {
+      const folder = w.directory.split("/").filter(Boolean).pop() || w.directory;
+      const chip = document.createElement("span");
+      chip.className = "watch-chip";
+      chip.title = `${w.directory} (${w.events_processed || 0} sync event(s))`;
+      chip.innerHTML = `<span class="watch-chip-name">${escapeHtml(folder)}</span>`;
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "watch-chip-remove";
+      removeBtn.setAttribute("aria-label", `Stop watching ${w.directory}`);
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", () => stopWatchDir(w.directory));
+      chip.appendChild(removeBtn);
+      watchList.appendChild(chip);
+    });
+
+    if (state.watchers.length >= 2) {
+      const stopAllBtn = document.createElement("button");
+      stopAllBtn.type = "button";
+      stopAllBtn.className = "btn btn-danger-ghost watch-stop-all";
+      stopAllBtn.textContent = "Stop all";
+      stopAllBtn.addEventListener("click", () => stopWatchDir(null));
+      watchList.appendChild(stopAllBtn);
+    }
   } else {
     watchPill.hidden = true;
     watchPill.classList.remove("is-watching");
-    watchBtn.textContent = "Watch";
-    watchBtn.classList.remove("is-active");
-    watchBtn.setAttribute("aria-pressed", "false");
+    watchList.hidden = true;
+    watchList.innerHTML = "";
+  }
+  updateWatchButtonForInput();
+}
+
+async function stopWatchDir(directory) {
+  try {
+    const url = directory
+      ? `/api/watch?directory=${encodeURIComponent(directory)}`
+      : "/api/watch";
+    const res = await fetch(url, { method: "DELETE" });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
+    showIngestFeedback(
+      directory
+        ? `<span>Stopped watching <strong>${escapeHtml(directory)}</strong>.</span>`
+        : "<span>Stopped all live watchers.</span>"
+    );
+    await fetchHealth();
+  } catch (err) {
+    showIngestFeedback(`Watch stop failed: ${escapeHtml(err.message)}`, true);
   }
 }
 
@@ -144,6 +251,35 @@ function showIngestFeedback(html, isError = false) {
   box.hidden = false;
   box.classList.toggle("is-error", isError);
   box.innerHTML = html;
+}
+
+function setIngestProgress(percent, label, visible = true) {
+  const box = el("ingest-progress");
+  const track = el("ingest-progress-track");
+  const fill = el("ingest-progress-fill");
+  const text = el("ingest-progress-label");
+  box.hidden = !visible;
+  const pct = Math.max(0, Math.min(100, Math.round(percent)));
+  track.setAttribute("aria-valuenow", String(pct));
+  fill.style.width = `${pct}%`;
+  if (label) text.textContent = label;
+}
+
+function phasePercent(phase, completed, total) {
+  const weights = {
+    walk: [5, 15],
+    hash: [15, 30],
+    prune: [30, 40],
+    chunk: [40, 58],
+    embed: [58, 86],
+    store: [86, 98],
+    done: [100, 100],
+  };
+  const [start, end] = weights[phase] || [10, 50];
+  if (total > 0) {
+    return start + (end - start) * Math.min(1, completed / total);
+  }
+  return start;
 }
 
 async function handleIngest(event) {
@@ -157,30 +293,62 @@ async function handleIngest(event) {
   const btn = el("ingest-btn");
   btn.disabled = true;
   btn.textContent = "Indexing…";
+  el("ingest-feedback").hidden = true;
+  setIngestProgress(4, "Starting incremental scan…", true);
+
+  let finalReport = null;
+  let streamError = null;
   try {
-    const res = await fetch("/api/ingest", {
+    const res = await fetch("/api/ingest/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ directory: dir }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
 
-    const errSuffix = data.errors?.length
-      ? ` · <span class="delta-prn">${data.errors.length} warning(s)</span>`
+    await consumeSse(res, (eventName, rawData) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch {
+        return;
+      }
+      if (eventName === "progress") {
+        setIngestProgress(
+          phasePercent(parsed.phase, parsed.completed, parsed.total),
+          parsed.message || parsed.phase,
+          true
+        );
+      } else if (eventName === "done") {
+        finalReport = parsed;
+      } else if (eventName === "error") {
+        streamError = parsed.message || "Ingestion error";
+      }
+    });
+
+    if (streamError) throw new Error(streamError);
+    if (!finalReport) throw new Error("Ingestion stream ended unexpectedly");
+
+    setIngestProgress(100, `Complete in ${Number(finalReport.elapsed_ms).toFixed(1)} ms`, true);
+    const errSuffix = finalReport.errors?.length
+      ? ` · <span class="delta-prn">${finalReport.errors.length} warning(s)</span>`
       : "";
     showIngestFeedback(
-      `<span>Indexed <strong>${escapeHtml(data.directory)}</strong></span>` +
-        `<span class="delta-add">+${data.added} added</span>` +
-        `<span class="delta-upd">~${data.updated} updated</span>` +
-        `<span>=${data.skipped} skipped</span>` +
-        `<span class="delta-prn">-${data.pruned} pruned</span>` +
-        `<span>${data.chunks_created} chunks · ${data.images_indexed} images · ${Number(data.elapsed_ms).toFixed(1)} ms${errSuffix}</span>`
+      `<span>Indexed <strong>${escapeHtml(finalReport.directory)}</strong></span>` +
+        `<span class="delta-add">+${finalReport.added} added</span>` +
+        `<span class="delta-upd">~${finalReport.updated} updated</span>` +
+        `<span>=${finalReport.skipped} skipped</span>` +
+        `<span class="delta-prn">-${finalReport.pruned} pruned</span>` +
+        `<span>${finalReport.chunks_created} chunks · ${finalReport.images_indexed} images · ${Number(finalReport.elapsed_ms).toFixed(1)} ms${errSuffix}</span>`
     );
     await fetchHealth();
     if (state.activeTab === "explorer") fetchExplorer();
     if (state.activeTab === "analytics") fetchAnalytics();
   } catch (err) {
+    setIngestProgress(0, "", false);
     showIngestFeedback(`Ingest failed: ${escapeHtml(err.message)}`, true);
   } finally {
     btn.disabled = false;
@@ -190,14 +358,12 @@ async function handleIngest(event) {
 
 async function handleWatchToggle() {
   const watchBtn = el("watch-btn");
+  const dir = el("ingest-dir-input").value.trim();
   watchBtn.disabled = true;
   try {
-    if (state.watching) {
-      const res = await fetch("/api/watch", { method: "DELETE" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      showIngestFeedback("Live watcher stopped.");
+    if (isInputWatched()) {
+      await stopWatchDir(dir);
     } else {
-      const dir = el("ingest-dir-input").value.trim();
       if (!dir) {
         showIngestFeedback("Enter a directory path before enabling Watch.", true);
         return;
@@ -210,14 +376,15 @@ async function handleWatchToggle() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       const init = data.initial_ingest;
+      const watchedPath = init?.directory || dir;
       showIngestFeedback(
-        `<span>Live watching <strong>${escapeHtml(data.directory)}</strong></span>` +
+        `<span>Live watching <strong>${escapeHtml(watchedPath)}</strong></span>` +
           (init
             ? `<span class="delta-add">+${init.added}</span> <span class="delta-upd">~${init.updated}</span> <span>=${init.skipped}</span>`
             : "")
       );
+      await fetchHealth();
     }
-    await fetchHealth();
   } catch (err) {
     showIngestFeedback(`Watch toggle failed: ${escapeHtml(err.message)}`, true);
   } finally {
@@ -728,11 +895,7 @@ async function handleAsk() {
       throw new Error(errData.error || `HTTP ${res.status}`);
     }
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    const handleEvent = (eventName, rawData) => {
+    await consumeSse(res, (eventName, rawData) => {
       if (!rawData) return;
       let parsed;
       try {
@@ -786,25 +949,7 @@ async function handleAsk() {
         answerEl.classList.remove("is-streaming");
         fetchSessions();
       }
-    };
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let boundary;
-      while ((boundary = buffer.indexOf("\n\n")) !== -1) {
-        const block = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        let eventName = "message";
-        const dataLines = [];
-        for (const line of block.split("\n")) {
-          if (line.startsWith("event:")) eventName = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-        }
-        handleEvent(eventName, dataLines.join("\n"));
-      }
-    }
+    });
   } catch (err) {
     if (err.name !== "AbortError") {
       errorEl.hidden = false;
@@ -950,11 +1095,156 @@ function closeLightbox() {
   lastFocusedBeforeModal = null;
 }
 
+/* ── Saved Search Presets ──────────────────────────────────────────────── */
+function setPresetStatus(msg) {
+  const s = el("preset-status");
+  if (s) s.textContent = msg || "";
+}
+
+function currentPresetConfig() {
+  return {
+    modality: state.modality,
+    rerank: state.rerank,
+    weights: { ...state.weights },
+    topK: state.topK,
+    mmrLambda: state.mmrLambda,
+    maxPerFile: el("filter-max-per-file").value || "",
+    extensions: el("filter-extensions").value.trim(),
+    path_prefix: el("filter-prefix").value.trim(),
+  };
+}
+
+function applyPresetConfig(cfg) {
+  if (!cfg || typeof cfg !== "object") return;
+  if (cfg.modality) {
+    state.modality = cfg.modality;
+    document.querySelectorAll("[data-modality]").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.modality === cfg.modality);
+    });
+  }
+  if (typeof cfg.rerank === "boolean") {
+    state.rerank = cfg.rerank;
+    el("rerank-toggle").checked = cfg.rerank;
+  }
+  if (cfg.weights && typeof cfg.weights === "object") {
+    const bm25 = Number.isFinite(Number(cfg.weights.bm25)) ? Number(cfg.weights.bm25) : 1.0;
+    const dense = Number.isFinite(Number(cfg.weights.dense)) ? Number(cfg.weights.dense) : 1.0;
+    const clip = Number.isFinite(Number(cfg.weights.clip)) ? Number(cfg.weights.clip) : 0.6;
+    state.weights = { bm25, dense, clip };
+    el("weight-bm25").value = String(bm25);
+    el("weight-bm25-val").textContent = bm25.toFixed(2);
+    el("weight-dense").value = String(dense);
+    el("weight-dense-val").textContent = dense.toFixed(2);
+    el("weight-clip").value = String(clip);
+    el("weight-clip-val").textContent = clip.toFixed(2);
+  }
+  if (Number.isFinite(Number(cfg.topK))) {
+    state.topK = Number(cfg.topK);
+    el("top-k-range").value = String(state.topK);
+    el("top-k-val").textContent = String(state.topK);
+  }
+  if (Number.isFinite(Number(cfg.mmrLambda))) {
+    state.mmrLambda = Number(cfg.mmrLambda);
+    el("mmr-range").value = String(state.mmrLambda);
+    el("mmr-val").textContent = state.mmrLambda >= 1.0 ? "Off" : state.mmrLambda.toFixed(1);
+  }
+  if (typeof cfg.extensions === "string") el("filter-extensions").value = cfg.extensions;
+  if (typeof cfg.path_prefix === "string") el("filter-prefix").value = cfg.path_prefix;
+  if (cfg.maxPerFile !== undefined) el("filter-max-per-file").value = String(cfg.maxPerFile || "");
+}
+
+async function fetchPresets(selectedId = null) {
+  try {
+    const res = await fetch("/api/presets");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.presets = Array.isArray(data.presets) ? data.presets : [];
+    const sel = el("preset-select");
+    const keepId = selectedId !== null ? String(selectedId) : sel.value;
+    sel.innerHTML = `<option value="">Saved presets…</option>`;
+    state.presets.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = String(p.id);
+      opt.textContent = p.name;
+      sel.appendChild(opt);
+    });
+    sel.value = state.presets.some((p) => String(p.id) === keepId) ? keepId : "";
+    el("preset-delete-btn").disabled = !sel.value;
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function handleSavePreset() {
+  const name = el("preset-name-input").value.trim();
+  if (!name) {
+    setPresetStatus("Enter a name first.");
+    el("preset-name-input").focus();
+    return;
+  }
+  const btn = el("preset-save-btn");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/presets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, config: currentPresetConfig() }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    el("preset-name-input").value = "";
+    await fetchPresets(data.id);
+    setPresetStatus(`Saved "${data.name}"`);
+  } catch (err) {
+    setPresetStatus(`Save failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleDeletePreset() {
+  const id = el("preset-select").value;
+  if (!id) return;
+  const btn = el("preset-delete-btn");
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/api/presets/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    await fetchPresets("");
+    setPresetStatus("Preset deleted.");
+  } catch (err) {
+    setPresetStatus(`Delete failed: ${err.message}`);
+    btn.disabled = false;
+  }
+}
+
 /* ── Event Wiring ──────────────────────────────────────────────────────── */
 function wireEvents() {
   el("ingest-form").addEventListener("submit", handleIngest);
+  el("ingest-dir-input").addEventListener("input", updateWatchButtonForInput);
   el("watch-btn").addEventListener("click", handleWatchToggle);
   el("clear-btn").addEventListener("click", handleClearIndex);
+
+  el("preset-save-btn").addEventListener("click", handleSavePreset);
+  el("preset-delete-btn").addEventListener("click", handleDeletePreset);
+  el("preset-select").addEventListener("change", (ev) => {
+    const id = ev.target.value;
+    el("preset-delete-btn").disabled = !id;
+    if (!id) {
+      setPresetStatus("");
+      return;
+    }
+    const preset = state.presets.find((p) => String(p.id) === id);
+    if (!preset) return;
+    applyPresetConfig(preset.config);
+    setPresetStatus(`Applied "${preset.name}"`);
+    if (el("search-input").value.trim() || el("image-query-input").value.trim()) {
+      handleSearch();
+    }
+  });
 
   el("tab-search").addEventListener("click", () => switchTab("search"));
   el("tab-explorer").addEventListener("click", () => switchTab("explorer"));
@@ -1055,6 +1345,9 @@ function wireEvents() {
     el("filter-prefix").value = "";
     el("filter-max-per-file").value = "";
     el("image-query-input").value = "";
+    el("preset-select").value = "";
+    el("preset-delete-btn").disabled = true;
+    setPresetStatus("");
   });
 
   el("context-close-btn").addEventListener("click", closeContextModal);
@@ -1095,4 +1388,5 @@ function wireEvents() {
 
 wireEvents();
 fetchHealth();
+fetchPresets();
 setInterval(fetchHealth, 10000);

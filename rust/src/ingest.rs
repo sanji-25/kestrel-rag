@@ -4,7 +4,8 @@ use notify_debouncer_mini::{new_debouncer, DebounceEventResult, DebouncedEventBa
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,8 @@ pub const IGNORED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
+const IGNORE_FILE_NAME: &str = ".kestrelignore";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestReport {
     pub directory: String,
@@ -39,25 +42,44 @@ pub struct IngestReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestProgress {
+    pub phase: String,
+    pub completed: usize,
+    pub total: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchEntry {
+    pub directory: String,
+    pub started_at: String,
+    pub last_sync_at: Option<String>,
+    pub events_processed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchStatus {
     pub active: bool,
     pub directory: Option<String>,
     pub started_at: Option<String>,
     pub last_sync_at: Option<String>,
     pub events_processed: u64,
+    pub watchers: Vec<WatchEntry>,
 }
 
 struct ActiveWatcher {
     directory: PathBuf,
     started_at: String,
+    last_sync_at: Arc<Mutex<Option<String>>>,
+    events_processed: Arc<Mutex<u64>>,
     _debouncer: Debouncer<notify_debouncer_mini::notify::RecommendedWatcher>,
 }
 
-/// Manages debounced live filesystem watching via `notify` + `notify-debouncer-mini`.
+/// Manages debounced live filesystem watching across multiple roots via `notify`.
 pub struct WatchManager {
     store: Arc<Store>,
     embedder: Arc<dyn Embedder>,
-    active: Mutex<Option<ActiveWatcher>>,
+    active: Mutex<HashMap<PathBuf, ActiveWatcher>>,
     last_sync_at: Arc<Mutex<Option<String>>>,
     events_processed: Arc<Mutex<u64>>,
 }
@@ -67,7 +89,7 @@ impl WatchManager {
         Self {
             store,
             embedder,
-            active: Mutex::new(None),
+            active: Mutex::new(HashMap::new()),
             last_sync_at: Arc::new(Mutex::new(None)),
             events_processed: Arc::new(Mutex::new(0)),
         }
@@ -81,25 +103,38 @@ impl WatchManager {
             anyhow::bail!("watch target is not a directory: {}", canonical.display());
         }
 
-        // Stop any previous watcher before starting a new one.
-        self.stop();
+        // Replace only an existing watcher for this same root; keep other roots active.
+        {
+            let mut guard = self.active.lock().unwrap();
+            guard.remove(&canonical);
+        }
 
         let store = Arc::clone(&self.store);
         let embedder = Arc::clone(&self.embedder);
         let root_for_cb = canonical.clone();
-        let last_sync = Arc::clone(&self.last_sync_at);
-        let events_counter = Arc::clone(&self.events_processed);
+        let global_last_sync = Arc::clone(&self.last_sync_at);
+        let global_events_counter = Arc::clone(&self.events_processed);
+        let root_last_sync = Arc::new(Mutex::new(None));
+        let root_events_counter = Arc::new(Mutex::new(0u64));
+        let cb_last_sync = Arc::clone(&root_last_sync);
+        let cb_events_counter = Arc::clone(&root_events_counter);
 
         let mut debouncer = new_debouncer(
             Duration::from_millis(600),
             move |result: DebounceEventResult| {
                 let should_sync = match result {
-                    Ok(DebouncedEventBatch::Events(events)) => events.iter().any(|ev| {
-                        !is_ignored_path(&ev.path, &root_for_cb)
-                            && (ev.path.is_dir()
-                                || detect_modality(&ev.path).is_some()
-                                || !ev.path.exists())
-                    }),
+                    Ok(DebouncedEventBatch::Events(events)) => {
+                        let rules = IgnoreRules::load(&root_for_cb);
+                        events.iter().any(|ev| {
+                            if ev.path.file_name() == Some(OsStr::new(IGNORE_FILE_NAME)) {
+                                return true;
+                            }
+                            !is_ignored_path(&ev.path, &root_for_cb, &rules)
+                                && (ev.path.is_dir()
+                                    || detect_modality(&ev.path).is_some()
+                                    || !ev.path.exists())
+                        })
+                    }
                     Ok(DebouncedEventBatch::Rescan) => true,
                     Ok(_) => false,
                     Err(err) => {
@@ -121,8 +156,11 @@ impl WatchManager {
                                 "watcher incrementally re-indexed changes"
                             );
                         }
-                        *last_sync.lock().unwrap() = Some(chrono::Utc::now().to_rfc3339());
-                        *events_counter.lock().unwrap() += 1;
+                        let ts = chrono::Utc::now().to_rfc3339();
+                        *cb_last_sync.lock().unwrap() = Some(ts.clone());
+                        *cb_events_counter.lock().unwrap() += 1;
+                        *global_last_sync.lock().unwrap() = Some(ts);
+                        *global_events_counter.lock().unwrap() += 1;
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "watcher re-index failed");
@@ -138,18 +176,33 @@ impl WatchManager {
             .with_context(|| format!("failed watching {}", canonical.display()))?;
 
         let started_at = chrono::Utc::now().to_rfc3339();
-        *self.active.lock().unwrap() = Some(ActiveWatcher {
-            directory: canonical,
-            started_at,
-            _debouncer: debouncer,
-        });
+        self.active.lock().unwrap().insert(
+            canonical.clone(),
+            ActiveWatcher {
+                directory: canonical,
+                started_at,
+                last_sync_at: root_last_sync,
+                events_processed: root_events_counter,
+                _debouncer: debouncer,
+            },
+        );
 
+        Ok(self.status())
+    }
+
+    pub fn stop_path(&self, directory: &Path) -> Result<WatchStatus> {
+        let key = directory
+            .canonicalize()
+            .unwrap_or_else(|_| directory.to_path_buf());
+        let mut guard = self.active.lock().unwrap();
+        guard.remove(&key);
+        drop(guard);
         Ok(self.status())
     }
 
     pub fn stop(&self) -> WatchStatus {
         let mut guard = self.active.lock().unwrap();
-        *guard = None;
+        guard.clear();
         drop(guard);
         self.status()
     }
@@ -158,21 +211,26 @@ impl WatchManager {
         let guard = self.active.lock().unwrap();
         let last_sync_at = self.last_sync_at.lock().unwrap().clone();
         let events_processed = *self.events_processed.lock().unwrap();
-        match &*guard {
-            Some(w) => WatchStatus {
-                active: true,
-                directory: Some(w.directory.to_string_lossy().to_string()),
-                started_at: Some(w.started_at.clone()),
-                last_sync_at,
-                events_processed,
-            },
-            None => WatchStatus {
-                active: false,
-                directory: None,
-                started_at: None,
-                last_sync_at,
-                events_processed,
-            },
+
+        let mut watchers: Vec<WatchEntry> = guard
+            .values()
+            .map(|w| WatchEntry {
+                directory: w.directory.to_string_lossy().to_string(),
+                started_at: w.started_at.clone(),
+                last_sync_at: w.last_sync_at.lock().unwrap().clone(),
+                events_processed: *w.events_processed.lock().unwrap(),
+            })
+            .collect();
+        watchers.sort_by(|a, b| a.directory.cmp(&b.directory));
+
+        let first = watchers.first();
+        WatchStatus {
+            active: !watchers.is_empty(),
+            directory: first.map(|w| w.directory.clone()),
+            started_at: first.map(|w| w.started_at.clone()),
+            last_sync_at,
+            events_processed,
+            watchers,
         }
     }
 }
@@ -198,6 +256,19 @@ pub fn ingest_directory(
     store: &Store,
     embedder: &dyn Embedder,
 ) -> Result<IngestReport> {
+    ingest_directory_with_progress(dir, store, embedder, |_| {})
+}
+
+/// Same as `ingest_directory`, invoking `on_progress` at each indexing stage.
+pub fn ingest_directory_with_progress<F>(
+    dir: &Path,
+    store: &Store,
+    embedder: &dyn Embedder,
+    mut on_progress: F,
+) -> Result<IngestReport>
+where
+    F: FnMut(IngestProgress),
+{
     let start = Instant::now();
     let canonical_root = dir
         .canonicalize()
@@ -207,12 +278,23 @@ pub fn ingest_directory(
     }
     let root_str = canonical_root.to_string_lossy().to_string();
     store.register_root(&root_str)?;
+    let ignore_rules = IgnoreRules::load(&canonical_root);
 
-    // Step 1: Collect supported files while skipping ignored dirs.
+    let mut emit = |phase: &str, completed: usize, total: usize, message: String| {
+        on_progress(IngestProgress {
+            phase: phase.to_string(),
+            completed,
+            total,
+            message,
+        });
+    };
+
+    // Step 1: Collect supported files while skipping ignored dirs and .kestrelignore patterns.
+    emit("walk", 0, 0, "Scanning directory…".to_string());
     let candidates: Vec<(PathBuf, Modality)> = WalkDir::new(&canonical_root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| should_visit(entry, &canonical_root))
+        .filter_entry(|entry| should_visit(entry, &canonical_root, &ignore_rules))
         .filter_map(|res| res.ok())
         .filter(|entry| entry.file_type().is_file())
         .filter_map(|entry| {
@@ -220,8 +302,21 @@ pub fn ingest_directory(
             detect_modality(&p).map(|m| (p, m))
         })
         .collect();
+    let candidate_count = candidates.len();
+    emit(
+        "walk",
+        candidate_count,
+        candidate_count,
+        format!("Found {candidate_count} supported file(s)"),
+    );
 
     // Step 2: Parallel SHA-256 hashing via rayon.
+    emit(
+        "hash",
+        0,
+        candidate_count,
+        format!("Computing SHA-256 hashes for {candidate_count} file(s)…"),
+    );
     let scanned_results: Vec<Result<ScannedFile, String>> = candidates
         .into_par_iter()
         .map(|(path, modality)| {
@@ -250,6 +345,12 @@ pub fn ingest_directory(
             Err(msg) => errors.push(msg),
         }
     }
+    emit(
+        "hash",
+        scanned_files.len(),
+        candidate_count,
+        format!("Hashed {} file(s)", scanned_files.len()),
+    );
 
     // Step 3: Diff against stored hashes under this root.
     let existing = store.file_hashes_under(&canonical_root)?;
@@ -266,6 +367,7 @@ pub fn ingest_directory(
 
     let mut skipped = 0usize;
     let mut to_process: Vec<(ScannedFile, bool)> = Vec::new();
+    let total_seen = scanned_files.len();
     for file in scanned_files {
         match existing.get(&file.path_str) {
             Some(prev_hash) if prev_hash == &file.sha256 => {
@@ -275,8 +377,21 @@ pub fn ingest_directory(
             None => to_process.push((file, false)),
         }
     }
+    let to_process_len = to_process.len();
+    emit(
+        "prune",
+        skipped,
+        total_seen,
+        format!("{to_process_len} to index · {skipped} unchanged · {pruned} pruned"),
+    );
 
     // Step 4: Parallel structure-aware chunking via rayon.
+    emit(
+        "chunk",
+        0,
+        to_process_len,
+        format!("Chunking {to_process_len} changed file(s)…"),
+    );
     let chunk_results: Vec<Result<PreparedFile, String>> = to_process
         .into_par_iter()
         .map(|(scanned, is_update)| match chunk_file(&scanned.canonical_path, scanned.modality) {
@@ -296,6 +411,12 @@ pub fn ingest_directory(
             Err(msg) => errors.push(msg),
         }
     }
+    emit(
+        "chunk",
+        prepared.len(),
+        to_process_len,
+        format!("Chunked {} file(s)", prepared.len()),
+    );
 
     // Step 5: Batch embeddings (dense BGE-Small + CLIP text + CLIP image).
     let mut text_inputs: Vec<String> = Vec::new();
@@ -321,6 +442,20 @@ pub fn ingest_directory(
                 text_refs.push((p_idx, d_idx));
             }
         }
+    }
+
+    let total_embed_items = text_inputs.len() + image_paths.len();
+    if total_embed_items > 0 {
+        emit(
+            "embed",
+            0,
+            total_embed_items,
+            format!(
+                "Embedding {} text chunk(s) and {} image(s)…",
+                text_inputs.len(),
+                image_paths.len()
+            ),
+        );
     }
 
     let dense_vecs: Vec<Option<Vec<f32>>> = if !text_inputs.is_empty() {
@@ -360,6 +495,15 @@ pub fn ingest_directory(
         Vec::new()
     };
 
+    if total_embed_items > 0 {
+        emit(
+            "embed",
+            total_embed_items,
+            total_embed_items,
+            format!("Generated embeddings for {total_embed_items} item(s)"),
+        );
+    }
+
     // Build NewChunk buffers per file.
     let mut file_chunks: Vec<Vec<NewChunk>> = prepared
         .iter()
@@ -394,8 +538,10 @@ pub fn ingest_directory(
     let mut updated = 0usize;
     let mut chunks_created = 0usize;
     let mut images_indexed = 0usize;
+    let prepared_len = prepared.len();
+    let store_step = (prepared_len / 20).max(1);
 
-    for (pf, chunks) in prepared.iter().zip(file_chunks.iter()) {
+    for (idx, (pf, chunks)) in prepared.iter().zip(file_chunks.iter()).enumerate() {
         store.upsert_file_with_chunks(
             &pf.scanned.path_str,
             &pf.scanned.sha256,
@@ -412,7 +558,24 @@ pub fn ingest_directory(
         if pf.scanned.modality.is_image() {
             images_indexed += 1;
         }
+        let done_count = idx + 1;
+        if done_count % store_step == 0 || done_count == prepared_len {
+            emit(
+                "store",
+                done_count,
+                prepared_len,
+                format!("Stored {done_count}/{prepared_len} file(s) in SQLite"),
+            );
+        }
     }
+
+    let elapsed_ms = (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    emit(
+        "done",
+        prepared_len,
+        prepared_len,
+        format!("Complete in {elapsed_ms:.1} ms"),
+    );
 
     Ok(IngestReport {
         directory: root_str,
@@ -423,32 +586,133 @@ pub fn ingest_directory(
         chunks_created,
         images_indexed,
         errors,
-        elapsed_ms: (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+        elapsed_ms,
     })
 }
 
-fn should_visit(entry: &DirEntry, root: &Path) -> bool {
+/// Lightweight `.kestrelignore` matcher supporting comments, directory suffixes (`dir/`),
+/// path prefixes (`a/b/`), and `*` wildcard globs (`*.min.js`, `gen_*`).
+#[derive(Debug, Default)]
+struct IgnoreRules {
+    patterns: Vec<String>,
+}
+
+impl IgnoreRules {
+    fn load(root: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(root.join(IGNORE_FILE_NAME)) else {
+            return Self::default();
+        };
+        let patterns = raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let normalized = line.replace('\\', "/");
+                normalized
+                    .strip_prefix("./")
+                    .unwrap_or(&normalized)
+                    .trim_start_matches('/')
+                    .to_string()
+            })
+            .filter(|line| !line.is_empty())
+            .collect();
+        Self { patterns }
+    }
+
+    fn is_ignored(&self, path: &Path, root: &Path, is_dir: bool) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            return false;
+        };
+        let rel_str = rel
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_str.is_empty() {
+            return false;
+        }
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        self.patterns.iter().any(|pat| {
+            if let Some(dir_pat) = pat.strip_suffix('/') {
+                if dir_pat.contains('/') {
+                    rel_str == dir_pat || rel_str.starts_with(&format!("{dir_pat}/"))
+                } else {
+                    rel.components()
+                        .filter_map(|c| c.as_os_str().to_str())
+                        .any(|c| wildcard_match(dir_pat, c))
+                }
+            } else if pat.contains('/') {
+                wildcard_match(pat, &rel_str)
+                    || (is_dir && rel_str == *pat)
+                    || rel_str.starts_with(&format!("{pat}/"))
+            } else {
+                wildcard_match(pat, file_name)
+                    || rel
+                        .components()
+                        .filter_map(|c| c.as_os_str().to_str())
+                        .any(|c| wildcard_match(pat, c))
+            }
+        })
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn should_visit(entry: &DirEntry, root: &Path, rules: &IgnoreRules) -> bool {
     if entry.path() == root {
         return true;
     }
-    if entry.file_type().is_dir() {
+    let is_dir = entry.file_type().is_dir();
+    if is_dir {
         if let Some(name) = entry.file_name().to_str() {
             if IGNORED_DIRS.contains(&name) {
                 return false;
             }
         }
     }
-    true
+    !rules.is_ignored(entry.path(), root, is_dir)
 }
 
-fn is_ignored_path(path: &Path, root: &Path) -> bool {
+fn is_ignored_path(path: &Path, root: &Path, rules: &IgnoreRules) -> bool {
     let rel = path.strip_prefix(root).unwrap_or(path);
-    rel.components().any(|comp| {
+    let builtin_ignored = rel.components().any(|comp| {
         comp.as_os_str()
             .to_str()
             .map(|s| IGNORED_DIRS.contains(&s))
             .unwrap_or(false)
-    })
+    });
+    builtin_ignored || rules.is_ignored(path, root, path.is_dir())
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -509,6 +773,54 @@ mod tests {
     }
 
     #[test]
+    fn kestrelignore_filters_dirs_globs_and_prefixes_and_emits_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::write(
+            root.join(".kestrelignore"),
+            "# Ignore generated assets\nmodel_prep/artifacts/\n*.min.js\nscratch_*\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("model_prep/artifacts")).unwrap();
+        fs::write(
+            root.join("model_prep/artifacts/tokenizer.md"),
+            "# Generated\nshould not index",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("web")).unwrap();
+        fs::write(root.join("web/bundle.min.js"), "export const x = 1;").unwrap();
+        fs::write(root.join("web/app.js"), "export function main() { return 1; }").unwrap();
+        fs::write(root.join("scratch_notes.md"), "# Temp").unwrap();
+        fs::write(root.join("keep.md"), "# Keep\nVisible document.").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let emb = MockEmbedder::new();
+        let mut phases = Vec::new();
+        let report = ingest_directory_with_progress(root, &store, &emb, |p| {
+            phases.push(p.phase);
+        })
+        .unwrap();
+
+        assert_eq!(report.added, 2);
+        let (files, _) = store.list_files(None, None, None, 20, 0).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("keep.md")));
+        assert!(paths.iter().any(|p| p.ends_with("web/app.js")));
+        assert!(!paths.iter().any(|p| p.contains("artifacts")));
+        assert!(!paths.iter().any(|p| p.ends_with("bundle.min.js")));
+        assert!(!paths.iter().any(|p| p.ends_with("scratch_notes.md")));
+
+        assert_eq!(phases.first().map(String::as_str), Some("walk"));
+        assert!(phases.iter().any(|p| p == "hash"));
+        assert!(phases.iter().any(|p| p == "prune"));
+        assert!(phases.iter().any(|p| p == "chunk"));
+        assert!(phases.iter().any(|p| p == "embed"));
+        assert!(phases.iter().any(|p| p == "store"));
+        assert_eq!(phases.last().map(String::as_str), Some("done"));
+    }
+
+    #[test]
     fn watcher_auto_indexes_newly_saved_file() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open_in_memory().unwrap());
@@ -517,6 +829,7 @@ mod tests {
 
         let status = manager.start(dir.path()).unwrap();
         assert!(status.active);
+        assert_eq!(status.watchers.len(), 1);
 
         let new_file = dir.path().join("live_note.md");
         fs::write(&new_file, "# Live\nAuto indexed by notify watcher.\n").unwrap();
@@ -532,6 +845,36 @@ mod tests {
 
         let stopped = manager.stop();
         assert!(!stopped.active);
+        assert!(stopped.watchers.is_empty());
         assert!(indexed, "expected live watcher to index newly created file within 5s");
+    }
+
+    #[test]
+    fn multi_root_watcher_tracks_and_stops_roots_independently() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let emb: Arc<dyn Embedder> = Arc::new(MockEmbedder::new());
+        let manager = WatchManager::new(Arc::clone(&store), Arc::clone(&emb));
+
+        let s1 = manager.start(dir1.path()).unwrap();
+        assert_eq!(s1.watchers.len(), 1);
+
+        let s2 = manager.start(dir2.path()).unwrap();
+        assert!(s2.active);
+        assert_eq!(s2.watchers.len(), 2);
+
+        let after_remove = manager.stop_path(dir1.path()).unwrap();
+        assert!(after_remove.active);
+        assert_eq!(after_remove.watchers.len(), 1);
+        let dir2_canon = dir2.path().canonicalize().unwrap();
+        assert_eq!(
+            after_remove.watchers[0].directory,
+            dir2_canon.to_string_lossy()
+        );
+
+        let stopped = manager.stop();
+        assert!(!stopped.active);
+        assert!(stopped.watchers.is_empty());
     }
 }

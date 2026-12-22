@@ -73,6 +73,13 @@
         <button id="watch-btn" class="btn btn-secondary" type="button" aria-pressed="false">Watch</button>
         <button id="clear-btn" class="btn btn-danger-ghost" type="button">Clear</button>
       </form>
+      <div id="ingest-progress" class="ingest-progress" hidden>
+        <div class="progress-track" role="progressbar" aria-label="Indexing progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="ingest-progress-track">
+          <div id="ingest-progress-fill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <span id="ingest-progress-label" class="progress-label" role="status" aria-live="polite">Preparing…</span>
+      </div>
+      <div id="watch-list" class="watch-list" hidden aria-label="Watched directories"></div>
       <div id="ingest-feedback" class="ingest-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></div>
     </section>
 
@@ -126,6 +133,16 @@
           </div>
 
           <div id="weights-drawer" class="weights-drawer" hidden>
+            <div class="presets-row">
+              <label class="presets-label" for="preset-select">Preset</label>
+              <select id="preset-select" class="text-input mono preset-select">
+                <option value="">Saved presets…</option>
+              </select>
+              <input id="preset-name-input" class="text-input preset-name-input" type="text" maxlength="80" placeholder="Preset name…" aria-label="Preset name" />
+              <button id="preset-save-btn" class="btn btn-secondary" type="button">Save Preset</button>
+              <button id="preset-delete-btn" class="btn btn-danger-ghost" type="button" disabled>Delete</button>
+              <span id="preset-status" class="preset-status" role="status" aria-live="polite"></span>
+            </div>
             <div class="slider-field">
               <div class="slider-header">
                 <label class="slider-name" for="weight-bm25">BM25 Lexical</label>

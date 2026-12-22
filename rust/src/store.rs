@@ -136,6 +136,14 @@ pub struct ChatMessageRecord {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchPreset {
+    pub id: i64,
+    pub name: String,
+    pub config: serde_json::Value,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalityFilter {
     All,
@@ -293,6 +301,13 @@ impl Store {
             );
 
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id);
+
+            CREATE TABLE IF NOT EXISTS presets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                config_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
             ",
         )
         .context("failed initializing SQLite schema and FTS5 tables")?;
@@ -959,6 +974,69 @@ impl Store {
         )?;
         Ok(affected > 0)
     }
+
+    pub fn save_preset(&self, name: &str, config: &serde_json::Value) -> Result<SearchPreset> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("preset name must not be empty");
+        }
+        if trimmed.chars().count() > 80 {
+            anyhow::bail!("preset name must be 80 characters or fewer");
+        }
+        if !config.is_object() {
+            anyhow::bail!("preset config must be a JSON object");
+        }
+        let config_json = serde_json::to_string(config)?;
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT INTO presets (name, config_json, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET
+                 config_json = excluded.config_json,
+                 created_at = excluded.created_at",
+            params![trimmed, config_json, now],
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT id FROM presets WHERE name = ?1",
+            params![trimmed],
+            |r| r.get(0),
+        )?;
+        Ok(SearchPreset {
+            id,
+            name: trimmed.to_string(),
+            config: config.clone(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_presets(&self) -> Result<Vec<SearchPreset>> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, config_json, created_at
+             FROM presets
+             ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let raw_json: String = row.get(2)?;
+                let config: serde_json::Value =
+                    serde_json::from_str(&raw_json).unwrap_or_else(|_| serde_json::json!({}));
+                Ok(SearchPreset {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    config,
+                    created_at: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_preset(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let affected = conn.execute("DELETE FROM presets WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
 }
 
 fn percentile_sorted(sorted: &[f64], pct: f64) -> f64 {
@@ -1220,5 +1298,50 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert!(store.delete_session(session.id).unwrap());
         assert!(store.get_session_messages(session.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn presets_crud_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let cfg1 = serde_json::json!({
+            "modality": "text",
+            "rerank": true,
+            "weights": { "bm25": 1.5, "dense": 1.0, "clip": 0.0 },
+            "extensions": "rs, md"
+        });
+        let p1 = store.save_preset("Rust Docs", &cfg1).unwrap();
+        assert_eq!(p1.name, "Rust Docs");
+
+        // Upsert by same name updates config while keeping a single row.
+        let cfg2 = serde_json::json!({
+            "modality": "text",
+            "rerank": false,
+            "weights": { "bm25": 2.0, "dense": 0.5, "clip": 0.0 },
+            "extensions": "rs"
+        });
+        let p1_upd = store.save_preset("Rust Docs", &cfg2).unwrap();
+        assert_eq!(p1_upd.id, p1.id);
+        assert_eq!(p1_upd.config["rerank"], false);
+
+        // Second preset ordered alphabetically.
+        store
+            .save_preset("Alpha Images", &serde_json::json!({ "modality": "image" }))
+            .unwrap();
+        let list = store.list_presets().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "Alpha Images");
+        assert_eq!(list[1].name, "Rust Docs");
+
+        // Presets survive clearing the file index.
+        store.clear().unwrap();
+        assert_eq!(store.list_presets().unwrap().len(), 2);
+
+        // Validation errors on empty name or non-object config.
+        assert!(store.save_preset("   ", &cfg2).is_err());
+        assert!(store.save_preset("Bad", &serde_json::json!([1, 2])).is_err());
+
+        assert!(store.delete_preset(p1.id).unwrap());
+        assert!(!store.delete_preset(p1.id).unwrap());
+        assert_eq!(store.list_presets().unwrap().len(), 1);
     }
 }

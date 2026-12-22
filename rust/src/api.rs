@@ -19,7 +19,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::embedder::Embedder;
-use crate::ingest::{ingest_directory, WatchManager};
+use crate::ingest::{ingest_directory, ingest_directory_with_progress, WatchManager};
 use crate::rag::{
     contextualize_query, export_session_markdown, stream_rag_response, HistoryTurn, LlmConfig,
 };
@@ -41,6 +41,17 @@ pub struct AppState {
 #[derive(Debug, Deserialize)]
 pub struct DirectoryRequest {
     pub directory: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WatchStopQuery {
+    pub directory: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SavePresetRequest {
+    pub name: String,
+    pub config: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +90,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/ingest", post(ingest_handler))
+        .route("/api/ingest/stream", post(ingest_stream_handler))
         .route("/api/watch", post(watch_start_handler))
         .route("/api/watch", delete(watch_stop_handler))
         .route("/api/search", post(search_handler))
@@ -87,6 +99,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/files", get(files_list_handler))
         .route("/api/chunk/{id}", get(chunk_context_handler))
         .route("/api/analytics", get(analytics_handler))
+        .route("/api/presets", get(presets_list_handler).post(preset_save_handler))
+        .route("/api/presets/{id}", delete(preset_delete_handler))
         .route("/api/sessions", get(sessions_list_handler))
         .route("/api/sessions/{id}", get(session_get_handler).delete(session_delete_handler))
         .route("/api/sessions/{id}/export", get(session_export_handler))
@@ -157,6 +171,50 @@ async fn ingest_handler(
     }
 }
 
+async fn ingest_stream_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DirectoryRequest>,
+) -> Response {
+    let dir = req.directory.trim().to_string();
+    if dir.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "directory must not be empty");
+    }
+
+    let store = Arc::clone(&state.store);
+    let embedder = Arc::clone(&state.embedder);
+    let (tx, rx) = mpsc::channel::<Event>(64);
+
+    tokio::task::spawn_blocking(move || {
+        let tx_prog = tx.clone();
+        let res = ingest_directory_with_progress(
+            Path::new(&dir),
+            &store,
+            embedder.as_ref(),
+            move |progress| {
+                if let Ok(data) = serde_json::to_string(&progress) {
+                    let _ = tx_prog.blocking_send(Event::default().event("progress").data(data));
+                }
+            },
+        );
+        match res {
+            Ok(report) => {
+                if let Ok(data) = serde_json::to_string(&report) {
+                    let _ = tx.blocking_send(Event::default().event("done").data(data));
+                }
+            }
+            Err(err) => {
+                let data = json!({ "message": err.to_string() }).to_string();
+                let _ = tx.blocking_send(Event::default().event("error").data(data));
+            }
+        }
+    });
+
+    let stream = ReceiverStream::new(rx).map(Ok::<Event, Infallible>);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
 async fn watch_start_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<DirectoryRequest>,
@@ -185,6 +243,7 @@ async fn watch_start_handler(
             "started_at": status.started_at,
             "last_sync_at": status.last_sync_at,
             "events_processed": status.events_processed,
+            "watchers": status.watchers,
             "initial_ingest": initial,
         }))
         .into_response(),
@@ -196,9 +255,17 @@ async fn watch_start_handler(
     }
 }
 
-async fn watch_stop_handler(State(state): State<Arc<AppState>>) -> Response {
-    let status = state.watcher.stop();
-    Json(status).into_response()
+async fn watch_stop_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<WatchStopQuery>,
+) -> Response {
+    match query.directory.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => match state.watcher.stop_path(Path::new(dir)) {
+            Ok(status) => Json(status).into_response(),
+            Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        },
+        None => Json(state.watcher.stop()).into_response(),
+    }
 }
 
 async fn search_handler(
@@ -462,6 +529,40 @@ async fn analytics_handler(State(state): State<Arc<AppState>>) -> Response {
         Err(err) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed computing analytics: {err}"),
+        ),
+    }
+}
+
+async fn presets_list_handler(State(state): State<Arc<AppState>>) -> Response {
+    match state.store.list_presets() {
+        Ok(presets) => Json(json!({ "presets": presets })).into_response(),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed listing presets: {err}"),
+        ),
+    }
+}
+
+async fn preset_save_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SavePresetRequest>,
+) -> Response {
+    match state.store.save_preset(&req.name, &req.config) {
+        Ok(preset) => Json(preset).into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn preset_delete_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match state.store.delete_preset(id) {
+        Ok(true) => Json(json!({ "deleted": true, "id": id })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "preset not found"),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed deleting preset: {err}"),
         ),
     }
 }
@@ -1113,5 +1214,181 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn streaming_ingest_multi_watch_and_presets_apis() {
+        let (app, _data_dir, _static_dir) = test_app();
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        fs::write(dir1.path().join("alpha.md"), "# Alpha\nStreaming ingest test.\n").unwrap();
+        fs::write(dir2.path().join("beta.rs"), "pub fn beta() -> usize { 42 }\n").unwrap();
+
+        // 1. Streaming ingest SSE.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ingest/stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "directory": dir1.path() }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(ct.contains("text/event-stream"));
+        let sse_text = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
+            .to_string();
+        assert!(sse_text.contains("event: progress"));
+        assert!(sse_text.contains("event: done"));
+        assert!(sse_text.contains("\"added\":1"));
+
+        // 2. Multi-root watch start + single-root stop + stop all.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/watch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "directory": dir1.path() }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/watch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "directory": dir2.path() }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let w_body = resp.into_body().collect().await.unwrap().to_bytes();
+        let w_json: serde_json::Value = serde_json::from_slice(&w_body).unwrap();
+        assert_eq!(w_json["active"], true);
+        assert_eq!(w_json["watchers"].as_array().unwrap().len(), 2);
+
+        let encoded_dir1 = dir1.path().to_string_lossy().replace('/', "%2F");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/watch?directory={encoded_dir1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let w_after: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(w_after["active"], true);
+        assert_eq!(w_after["watchers"].as_array().unwrap().len(), 1);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/watch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let w_stopped: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(w_stopped["active"], false);
+        assert_eq!(w_stopped["watchers"].as_array().unwrap().len(), 0);
+
+        // 3. Saved search presets CRUD.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/presets")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "Code Only",
+                            "config": {
+                                "modality": "text",
+                                "rerank": true,
+                                "extensions": "rs",
+                                "weights": { "bm25": 1.5, "dense": 1.0, "clip": 0.0 }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let created: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let pid = created["id"].as_i64().unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/presets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let listed: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(listed["presets"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["presets"][0]["name"], "Code Only");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/presets/{pid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/presets/{pid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

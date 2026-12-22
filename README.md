@@ -100,19 +100,22 @@ LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=llama3.2 make dev
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Status, uptime, model backend states, file/chunk/image counts, watcher state, SQLite size |
-| `POST` | `/api/ingest` | `{ "directory": "..." }` → incremental SHA-256 ingestion (`added`, `updated`, `skipped`, `pruned`, `chunks_created`, `images_indexed`, `elapsed_ms`) |
-| `POST` | `/api/watch` | `{ "directory": "..." }` → initial ingest + debounced recursive live watching (`notify`) |
-| `DELETE` | `/api/watch` | Stop active directory watcher |
+| `POST` | `/api/ingest` | `{ "directory": "..." }` → incremental SHA-256 ingestion respecting built-in ignores and optional `.kestrelignore` globs (`added`, `updated`, `skipped`, `pruned`, `chunks_created`, `images_indexed`, `elapsed_ms`) |
+| `POST` | `/api/ingest/stream` | SSE version of `/api/ingest` emitting `progress` (`phase`, `completed`, `total`, `message`), `done` (`IngestReport`), and `error` events |
+| `POST` | `/api/watch` | `{ "directory": "..." }` → initial ingest + debounced recursive live watching (`notify`); supports multiple concurrent roots |
+| `DELETE` | `/api/watch` | Stops all active watchers, or pass `?directory=...` to stop a single watched root while keeping others active |
 | `POST` | `/api/search` | Hybrid retrieval with `modality` (`all\|text\|image`), `top_k`, `rerank`, `weights` (`bm25`, `dense`, `clip`), optional `image_path`, `path_prefix`, `extensions`, `max_per_file`, `mmr_lambda`, per-stage latency waterfall & per-channel scores |
 | `POST` | `/api/ask` | SSE stream emitting `retrieval`, `prompt`, `token`..., and `done` events with grounded inline citations (`[1]`, `[2]`) and optional multi-turn `session_id` persistence & query contextualization |
 | `GET` | `/api/file?path=...` | Safely serves indexed files/image thumbnails restricted strictly to canonicalized ingested root directories (`..` and symlink escapes return `403`, `25 MB` cap, `sandbox` CSP) |
 | `GET` | `/api/files` | Corpus Explorer listing indexed files with chunk counts, size, short SHA-256, and `modality`/`ext`/`prefix`/`limit`/`offset` filters |
 | `GET` | `/api/chunk/{id}` | Returns target chunk plus immediate previous and next sibling chunks from the same file |
 | `GET` | `/api/analytics` | Modality/extension chunk breakdown plus total queries, zero-hit count, `p50`/`p95` latency, and recent query log |
+| `GET` / `POST` | `/api/presets` | Lists or saves (upsert by name) reusable hybrid search filter/weight presets in SQLite |
+| `DELETE` | `/api/presets/{id}` | Deletes a saved search preset |
 | `GET` | `/api/sessions` | Lists persisted multi-turn RAG conversation threads |
 | `GET` / `DELETE` | `/api/sessions/{id}` | Fetches full thread message history or deletes a thread |
 | `GET` | `/api/sessions/{id}/export` | Downloads a thread as portable Markdown with numbered source citations |
-| `DELETE` | `/api/index` | Stops watcher and clears SQLite file/chunk/FTS5 tables (preserves saved chat threads) |
+| `DELETE` | `/api/index` | Stops watchers and clears SQLite file/chunk/FTS5 tables (preserves saved chat threads and presets) |
 
 Missing static assets (`.css`, `.js`, `.woff2`, `/styles/*`) return true HTTP `404`.
 
