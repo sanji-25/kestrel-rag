@@ -117,13 +117,15 @@ docker run --rm -p 127.0.0.1:8090:8090 \
 **Cloud hosts (Fly.io, Railway, Render, VPS):**
 - Mount a persistent volume at `/data` (holds `kestrel.db` and `models/` cache, `~1.8 GB` for real ONNX models).
 - Size memory at **2–4 GB RAM** for `KESTREL_EMBEDDER=fastembed`, or **512 MB** for `KESTREL_EMBEDDER=mock`.
-- **Security before public exposure:** `POST /api/ingest`, `POST /api/watch`, and `DELETE /api/index` have no built-in authentication. Place a reverse proxy with auth/TLS (or VPN/private network) in front of the container before binding it to a public URL.
+- **Optional API-key auth:** Set `KESTREL_API_KEY=<secret>` to protect all `/api/*` endpoints (except minimal liveness `/api/health`). CLI clients pass `Authorization: Bearer <key>` or `X-API-Key: <key>`; browsers unlock via `POST /api/auth/login` (`HttpOnly; SameSite=Strict` derived session cookie, `Secure` under HTTPS proxy).
 
 ## HTTP API Reference
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Status, uptime, model backend states, file/chunk/image counts, watcher state, SQLite size |
+| `GET` | `/api/health` | Status & liveness (returns redacted payload when `KESTREL_API_KEY` is enabled and unauthenticated; full stats, models, watcher, and LLM state when authorized) |
+| `POST` | `/api/auth/login` | `{ "api_key": "..." }` → verifies `KESTREL_API_KEY` in constant time and sets derived `HttpOnly; SameSite=Strict` session cookie |
+| `POST` | `/api/auth/logout` | Clears the session cookie |
 | `POST` | `/api/ingest` | `{ "directory": "..." }` → incremental SHA-256 ingestion respecting built-in ignores and optional `.kestrelignore` globs (`added`, `updated`, `skipped`, `pruned`, `chunks_created`, `images_indexed`, `elapsed_ms`) |
 | `POST` | `/api/ingest/stream` | SSE version of `/api/ingest` emitting `progress` (`phase`, `completed`, `total`, `message`), `done` (`IngestReport`), and `error` events |
 | `POST` | `/api/watch` | `{ "directory": "..." }` → initial ingest + debounced recursive live watching (`notify`); supports multiple concurrent roots |

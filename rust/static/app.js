@@ -118,6 +118,69 @@ function switchTab(tab) {
   if (tab === "analytics") fetchAnalytics();
 }
 
+/* ── Optional Auth Modal ───────────────────────────────────────────────── */
+function openAuthModal(message = "") {
+  const modal = el("auth-modal");
+  const err = el("auth-error");
+  if (message) {
+    err.hidden = false;
+    err.textContent = message;
+  } else {
+    err.hidden = true;
+    err.textContent = "";
+  }
+  if (modal.hidden) {
+    modal.hidden = false;
+    el("auth-key-input").focus();
+  }
+}
+
+function closeAuthModal() {
+  el("auth-modal").hidden = true;
+  el("auth-error").hidden = true;
+  el("auth-key-input").value = "";
+}
+
+async function handleAuthLogin(event) {
+  event.preventDefault();
+  const key = el("auth-key-input").value.trim();
+  const btn = el("auth-submit-btn");
+  const errBox = el("auth-error");
+  if (!key) {
+    openAuthModal("Enter the server API key.");
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "Unlocking…";
+  errBox.hidden = true;
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_key: key }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    closeAuthModal();
+    await fetchHealth();
+    await fetchPresets();
+  } catch (err) {
+    openAuthModal(err.message || "Invalid API key.");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Unlock";
+  }
+}
+
+async function handleAuthLogout() {
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } finally {
+    el("lock-btn").hidden = true;
+    await fetchHealth();
+  }
+}
+
 /* ── Health & Ingestion ────────────────────────────────────────────────── */
 async function fetchHealth() {
   const pill = el("health-pill");
@@ -127,6 +190,17 @@ async function fetchHealth() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
 
+    if (data.auth_required && !data.authenticated) {
+      pill.classList.remove("is-healthy");
+      pill.classList.add("is-error");
+      label.textContent = "Locked";
+      el("lock-btn").hidden = true;
+      openAuthModal();
+      return false;
+    }
+
+    closeAuthModal();
+    el("lock-btn").hidden = !data.auth_required;
     pill.classList.remove("is-error");
     pill.classList.add("is-healthy");
     const backend = data.models?.backend === "mock" ? "Mock" : "ONNX";
@@ -153,11 +227,13 @@ async function fetchHealth() {
       dirInput.value = data.index.roots[0];
       updateWatchButtonForInput();
     }
+    return true;
   } catch (err) {
     pill.classList.remove("is-healthy");
     pill.classList.add("is-error");
     label.textContent = "Offline";
     pill.title = String(err);
+    return false;
   }
 }
 
@@ -1223,6 +1299,9 @@ async function handleDeletePreset() {
 
 /* ── Event Wiring ──────────────────────────────────────────────────────── */
 function wireEvents() {
+  el("auth-form").addEventListener("submit", handleAuthLogin);
+  el("lock-btn").addEventListener("click", handleAuthLogout);
+
   el("ingest-form").addEventListener("submit", handleIngest);
   el("ingest-dir-input").addEventListener("input", updateWatchButtonForInput);
   el("watch-btn").addEventListener("click", handleWatchToggle);
@@ -1361,6 +1440,9 @@ function wireEvents() {
   });
 
   document.addEventListener("keydown", (ev) => {
+    if (!el("auth-modal").hidden) {
+      return;
+    }
     if (ev.key === "Escape") {
       if (!el("context-modal").hidden) {
         closeContextModal();
@@ -1387,6 +1469,7 @@ function wireEvents() {
 }
 
 wireEvents();
-fetchHealth();
-fetchPresets();
+fetchHealth().then((ok) => {
+  if (ok) fetchPresets();
+});
 setInterval(fetchHealth, 10000);

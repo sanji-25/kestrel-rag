@@ -53,6 +53,7 @@
           <span class="telemetry-label">SQLite</span>
           <span id="stat-db-size" class="telemetry-value">0 KB</span>
         </div>
+        <button id="lock-btn" class="btn btn-ghost lock-btn" type="button" hidden title="Sign out and lock session">Lock</button>
       </div>
     </header>
 
@@ -394,6 +395,19 @@
         <span id="lightbox-caption"></span>
         <button id="lightbox-close-btn" class="btn btn-secondary" type="button">Close</button>
       </div>
+    </div>
+  </div>
+
+  <div id="auth-modal" class="lightbox" hidden role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="lightbox-inner auth-modal-inner">
+      <h2 id="auth-modal-title" class="auth-title">Unlock Kestrel Console</h2>
+      <p class="auth-desc">This instance is protected by <code>KESTREL_API_KEY</code>. Enter the key to unlock indexing, search, and RAG.</p>
+      <form id="auth-form" class="auth-form">
+        <label class="sr-only" for="auth-key-input">API key</label>
+        <input id="auth-key-input" class="text-input mono" type="password" autocomplete="current-password" placeholder="Enter API key…" required />
+        <div id="auth-error" class="error-banner" hidden role="alert"></div>
+        <button id="auth-submit-btn" class="btn btn-primary" type="submit">Unlock</button>
+      </form>
     </div>
   </div>
 

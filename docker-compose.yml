@@ -10,6 +10,7 @@ services:
       PORT: "8090"
       KESTREL_EMBEDDER: "${KESTREL_EMBEDDER:-fastembed}"
       KESTREL_PRELOAD_MODELS: "${KESTREL_PRELOAD_MODELS:-0}"
+      KESTREL_API_KEY: "${KESTREL_API_KEY:-}"
       LLM_BASE_URL: "${LLM_BASE_URL:-}"
       LLM_MODEL: "${LLM_MODEL:-llama3.2}"
     volumes:

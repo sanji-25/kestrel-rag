@@ -1725,3 +1725,35 @@ input[type="range"].slider-clip { --slider-accent: var(--accent-clip); }
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ── Optional API Key Auth Modal ──────────────────────────────────────── */
+.lock-btn {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 0.74rem;
+  border: 1px solid var(--border-subtle);
+}
+
+.auth-modal-inner {
+  width: min(400px, 92vw);
+  padding: 20px;
+  gap: 12px;
+}
+
+.auth-title {
+  font-size: 1rem;
+  font-weight: 640;
+  color: var(--text-primary);
+}
+
+.auth-desc {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}

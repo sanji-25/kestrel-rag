@@ -70,6 +70,10 @@ struct Cli {
     /// Optional bearer token for LLM_BASE_URL
     #[arg(long, env = "LLM_API_KEY")]
     llm_api_key: Option<String>,
+
+    /// Optional API key protecting all /api/* routes except /api/health
+    #[arg(long, env = "KESTREL_API_KEY")]
+    api_key: Option<String>,
 }
 
 fn resolve_static_dir(configured: Option<PathBuf>) -> PathBuf {
@@ -146,12 +150,27 @@ async fn main() -> Result<()> {
         api_key: cli.llm_api_key,
     };
 
+    let api_key = cli
+        .api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    let is_loopback = matches!(cli.host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    if api_key.is_some() {
+        tracing::info!("KESTREL_API_KEY enabled: protecting all /api/* routes except /api/health");
+    } else if !is_loopback {
+        tracing::warn!(
+            host = %cli.host,
+            "binding non-loopback address without KESTREL_API_KEY — place TLS/auth in front before exposing publicly"
+        );
+    }
+
     let state = Arc::new(AppState {
         store,
         embedder,
         watcher: Arc::clone(&watcher),
         static_dir: static_dir.clone(),
         llm_config,
+        api_key,
         started_at: Instant::now(),
     });
 

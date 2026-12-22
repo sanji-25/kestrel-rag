@@ -1,6 +1,7 @@
 use axum::{
-    extract::{Path as AxumPath, Query, State},
-    http::{header, StatusCode, Uri},
+    extract::{Path as AxumPath, Query, Request as AxumRequest, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -10,6 +11,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +29,7 @@ use crate::search::{execute_search, validate_path_in_roots, SearchRequest};
 use crate::store::Store;
 
 const MAX_SERVED_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const SESSION_COOKIE_NAME: &str = "kestrel_session";
 const CONSOLE_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'";
 
 pub struct AppState {
@@ -35,7 +38,13 @@ pub struct AppState {
     pub watcher: Arc<WatchManager>,
     pub static_dir: PathBuf,
     pub llm_config: LlmConfig,
+    pub api_key: Option<String>,
     pub started_at: Instant,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuthLoginRequest {
+    pub api_key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,9 +95,125 @@ fn search_error_response(err: anyhow::Error) -> Response {
     }
 }
 
+/// Compare byte slices in constant time by hashing both sides to 32 bytes first
+/// so neither content nor length leaks via early-exit timing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (x, y) in ha.iter().zip(hb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn session_token_for(api_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"kestrel-session:");
+    hasher.update(api_key.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            (k.trim() == name).then(|| v.trim())
+        })
+}
+
+fn is_authorized(headers: &HeaderMap, configured_key: Option<&str>) -> bool {
+    let Some(expected) = configured_key else {
+        return true;
+    };
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if auth.len() >= 7 && auth[..7].eq_ignore_ascii_case("bearer ") {
+            if constant_time_eq(auth[7..].trim().as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    if let Some(x_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        if constant_time_eq(x_key.trim().as_bytes(), expected.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(cookie_val) = extract_cookie(headers, SESSION_COOKIE_NAME) {
+        let expected_tok = session_token_for(expected);
+        if constant_time_eq(cookie_val.as_bytes(), expected_tok.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_session_cookie(value: &str, max_age_secs: u64, headers: &HeaderMap) -> String {
+    let is_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    let secure = if is_https { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE_NAME}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}{secure}"
+    )
+}
+
+async fn require_api_key(
+    State(state): State<Arc<AppState>>,
+    req: AxumRequest,
+    next: Next,
+) -> Response {
+    if is_authorized(req.headers(), state.api_key.as_deref()) {
+        next.run(req).await
+    } else {
+        let mut resp = json_error(StatusCode::UNAUTHORIZED, "API key required");
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"kestrel\""),
+        );
+        resp
+    }
+}
+
+async fn auth_login_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AuthLoginRequest>,
+) -> Response {
+    let Some(expected) = state.api_key.as_deref() else {
+        return Json(json!({ "authenticated": true, "auth_required": false })).into_response();
+    };
+    if !constant_time_eq(req.api_key.trim().as_bytes(), expected.as_bytes()) {
+        return json_error(StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    let token = session_token_for(expected);
+    let cookie = build_session_cookie(&token, 604_800, &headers);
+    let mut resp = Json(json!({ "authenticated": true, "auth_required": true })).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+async fn auth_logout_handler(headers: HeaderMap) -> Response {
+    let cookie = build_session_cookie("", 0, &headers);
+    let mut resp = Json(json!({ "authenticated": false })).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/api/health", get(health_handler))
+    let protected_api = Router::new()
         .route("/api/ingest", post(ingest_handler))
         .route("/api/ingest/stream", post(ingest_stream_handler))
         .route("/api/watch", post(watch_start_handler))
@@ -105,11 +230,33 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}", get(session_get_handler).delete(session_delete_handler))
         .route("/api/sessions/{id}/export", get(session_export_handler))
         .route("/api/index", delete(clear_index_handler))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_api_key,
+        ));
+
+    Router::new()
+        .route("/api/health", get(health_handler))
+        .route("/api/auth/login", post(auth_login_handler))
+        .route("/api/auth/logout", post(auth_logout_handler))
+        .merge(protected_api)
         .fallback(static_handler)
         .with_state(state)
 }
 
-async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
+async fn health_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let auth_required = state.api_key.is_some();
+    let authenticated = is_authorized(&headers, state.api_key.as_deref());
+    if auth_required && !authenticated {
+        return Json(json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+            "auth_required": true,
+            "authenticated": false
+        }))
+        .into_response();
+    }
+
     let stats = match state.store.stats() {
         Ok(s) => s,
         Err(err) => {
@@ -130,6 +277,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "auth_required": auth_required,
+        "authenticated": true,
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "models": state.embedder.model_status(),
         "index": stats,
@@ -749,6 +898,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_app() -> (Router, tempfile::TempDir, tempfile::TempDir) {
+        test_app_with_key(None)
+    }
+
+    fn test_app_with_key(api_key: Option<&str>) -> (Router, tempfile::TempDir, tempfile::TempDir) {
         let data_dir = tempfile::tempdir().unwrap();
         let static_dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(static_dir.path().join("styles")).unwrap();
@@ -765,6 +918,7 @@ mod tests {
             watcher,
             static_dir: static_dir.path().to_path_buf(),
             llm_config: LlmConfig::default(),
+            api_key: api_key.map(str::to_string),
             started_at: Instant::now(),
         });
 
@@ -1390,5 +1544,184 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn constant_time_eq_handles_matches_and_length_diffs() {
+        assert!(constant_time_eq(b"secret-key", b"secret-key"));
+        assert!(!constant_time_eq(b"secret-key", b"secret-kez"));
+        assert!(!constant_time_eq(b"secret", b"secret-longer"));
+    }
+
+    #[tokio::test]
+    async fn api_key_auth_protects_routes_and_session_cookie() {
+        let secret = "kestrel-test-token-42";
+        let (app, _data_dir, _static_dir) = test_app_with_key(Some(secret));
+
+        // 1. Unauthenticated /api/health returns 200 with redacted liveness payload only.
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let h_json: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(h_json["auth_required"], true);
+        assert_eq!(h_json["authenticated"], false);
+        assert!(h_json.get("index").is_none());
+        assert!(h_json.get("watcher").is_none());
+
+        // 2. Protected routes reject missing and wrong keys with 401.
+        for (method, uri) in [
+            ("GET", "/api/files"),
+            ("GET", "/api/analytics"),
+            ("GET", "/api/presets"),
+            ("DELETE", "/api/index"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().method(method).uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "expected 401 for {method} {uri}");
+        }
+
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/files")
+                    .header(header::AUTHORIZATION, "Bearer wrong-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Bearer and X-API-Key succeed.
+        let bearer_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/files")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bearer_resp.status(), StatusCode::OK);
+
+        let header_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/presets")
+                    .header("x-api-key", secret)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(header_resp.status(), StatusCode::OK);
+
+        // 4. Login issues HttpOnly SameSite=Strict cookie (with Secure under HTTPS proxy)
+        // and does not embed the raw API key.
+        let bad_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "api_key": "nope" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+
+        let login_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::from(json!({ "api_key": secret }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let set_cookie = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("Secure"));
+        assert!(!set_cookie.contains(secret));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        let authed_health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed_health.status(), StatusCode::OK);
+        let ah_json: serde_json::Value = serde_json::from_slice(
+            &authed_health.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(ah_json["authenticated"], true);
+        assert!(ah_json.get("index").is_some());
+
+        let authed_files = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/files")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed_files.status(), StatusCode::OK);
+
+        // 5. Logout expires the session cookie.
+        let logout_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), StatusCode::OK);
+        let cleared_cookie = logout_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cleared_cookie.contains("Max-Age=0"));
     }
 }
