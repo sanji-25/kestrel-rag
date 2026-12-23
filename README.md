@@ -4,6 +4,8 @@ Kestrel is a local-first, single-binary **Multimodal Semantic Search & Hybrid RA
 
 Zero external vector database containers required — embeddings, lexical indexes, and document metadata live cleanly inside a single SQLite database (`data/kestrel.db`).
 
+> **Live Demo:** [https://kestrel-rag.cloud.run](https://kestrel-rag.cloud.run) *(Google Cloud Run Starter Tier — pre-indexed 8-file multimodal demo corpus using deterministic `MockEmbedder`; run locally via Docker or `make dev` for full ONNX `BGE-Small` + `CLIP-ViT-B-32` + `BGE-Reranker` inference and persistent disk.)*
+
 ## Architecture
 
 ```mermaid

@@ -19,7 +19,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# OS / Editor
+# OS / Editor / Local Cloud Config
 .DS_Store
 *.swp
 .env
+.firebaserc
