@@ -492,6 +492,9 @@ async function handleClearIndex() {
     const res = await fetch("/api/index", { method: "DELETE" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    cancelSearch();
+    closeContextModal();
+    closeRagDrawer();
     showIngestFeedback("SQLite file index cleared and watcher stopped (saved threads preserved).");
     el("waterfall-card").hidden = true;
     el("results-meta").hidden = true;
@@ -704,6 +707,14 @@ function renderHits(hits, query, meta = null) {
   });
 }
 
+let searchRequest = 0;
+function cancelSearch() {
+  ++searchRequest;
+  el("results-list").setAttribute("aria-busy", "false");
+  el("search-btn").disabled = false;
+  el("search-btn").textContent = "Search";
+}
+
 async function handleSearch(event) {
   if (event) event.preventDefault();
   switchTab("search");
@@ -719,6 +730,7 @@ async function handleSearch(event) {
     return;
   }
 
+  const request = ++searchRequest;
   const btn = el("search-btn");
   btn.disabled = true;
   btn.textContent = "Searching…";
@@ -731,15 +743,15 @@ async function handleSearch(event) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (request !== searchRequest) return;
     renderWaterfall(data.latency);
     renderHits(data.hits, payload.query, data);
   } catch (err) {
+    if (request !== searchRequest) return;
     errBox.hidden = false;
     errBox.textContent = `Search error: ${err.message}`;
   } finally {
-    list.setAttribute("aria-busy", "false");
-    btn.disabled = false;
-    btn.textContent = "Search";
+    if (request === searchRequest) cancelSearch();
   }
 }
 
@@ -750,7 +762,9 @@ function chunkRangeLabel(c) {
   return c.modality;
 }
 
+let contextRequest = 0;
 async function openChunkContext(chunkId) {
+  const request = ++contextRequest;
   lastFocusedBeforeModal = document.activeElement;
   const modal = el("context-modal");
   const body = el("context-modal-body");
@@ -765,6 +779,7 @@ async function openChunkContext(chunkId) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
 
+    if (request !== contextRequest) return;
     title.textContent = `${data.chunk.file_path} (${data.sibling_count} chunk(s))`;
     const sections = [
       ["Previous chunk", data.prev, false],
@@ -785,12 +800,14 @@ async function openChunkContext(chunkId) {
       )
       .join("");
   } catch (err) {
+    if (request !== contextRequest) return;
     title.textContent = "Context unavailable";
     body.innerHTML = `<div class="error-banner">${escapeHtml(err.message)}</div>`;
   }
 }
 
 function closeContextModal() {
+  ++contextRequest;
   el("context-modal").hidden = true;
   if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
     lastFocusedBeforeModal.focus();
@@ -929,6 +946,7 @@ async function handleAsk() {
   }
 
   el("search-error").hidden = true;
+  cancelSearch();
   openRagDrawer();
 
   if (state.ragAbort) state.ragAbort.abort();
@@ -972,7 +990,7 @@ async function handleAsk() {
     }
 
     await consumeSse(res, (eventName, rawData) => {
-      if (!rawData) return;
+      if (controller.signal.aborted || !rawData) return;
       let parsed;
       try {
         parsed = JSON.parse(rawData);
@@ -1027,14 +1045,16 @@ async function handleAsk() {
       }
     });
   } catch (err) {
-    if (err.name !== "AbortError") {
+    if (!controller.signal.aborted && err.name !== "AbortError") {
       errorEl.hidden = false;
       errorEl.textContent = `Ask failed: ${err.message}`;
     }
   } finally {
-    answerEl.classList.remove("is-streaming");
-    askBtn.disabled = false;
-    if (state.ragAbort === controller) state.ragAbort = null;
+    if (state.ragAbort === controller || !state.ragAbort) {
+      answerEl.classList.remove("is-streaming");
+      askBtn.disabled = false;
+      state.ragAbort = null;
+    }
   }
 }
 
